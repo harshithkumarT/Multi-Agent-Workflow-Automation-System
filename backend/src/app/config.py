@@ -37,7 +37,11 @@ class Settings(BaseSettings):
 
     groq_api_key: str = Field("", repr=False)
     groq_model: str = "llama-3.3-70b-versatile"
+    # Also embeds long-term memories, whichever provider runs the agents.
     gemini_api_key: str = Field("", repr=False)
+    gemini_model: str = "gemini-3.5-flash-lite"
+    # Who runs the agents. auto: Groq if its key is set, else Gemini.
+    llm_provider: Literal["auto", "groq", "gemini"] = "auto"
     tavily_api_key: str = Field("", repr=False)
 
     smtp_host: str = "localhost"
@@ -86,6 +90,15 @@ class Settings(BaseSettings):
                 "characters when APP_ENV=production"
             )
         return self
+
+    @property
+    def active_llm_provider(self) -> Literal["groq", "gemini"] | None:
+        """The provider that runs the agents; None if the chosen one has no key."""
+        if self.llm_provider != "gemini" and self.groq_api_key.strip():
+            return "groq"
+        if self.llm_provider != "groq" and self.gemini_api_key.strip():
+            return "gemini"
+        return None
 
 
 @lru_cache

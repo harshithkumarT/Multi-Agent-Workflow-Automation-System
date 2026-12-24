@@ -16,7 +16,7 @@ The parts a chatbot does not have are the point of the project:
 - Quality, token use and cost are measured (evals, per-call cost records).
 
 **Stack:** Python 3.12, FastAPI, LangGraph with the Postgres checkpointer, Celery,
-Redis, PostgreSQL 17 with pgvector, Groq (LLM), Tavily (web search), Gemini
+Redis, PostgreSQL 17 with pgvector, Groq or Gemini (LLM), Tavily (web search), Gemini
 (embeddings for memory). Next.js 16.5, React 19, Tailwind 4, React Flow.
 
 ## How a request flows
@@ -70,9 +70,14 @@ Requirements: Docker with Compose v2.24 or newer.
    | Variable | Needed for | Where to get it |
    |---|---|---|
    | `JWT_SECRET` | the stack to start at all | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-   | `GROQ_API_KEY` | every agent (LLM calls) | console.groq.com |
+   | `GROQ_API_KEY` or `GEMINI_API_KEY` | every agent (LLM calls); one of the two is enough | console.groq.com, aistudio.google.com |
    | `TAVILY_API_KEY` | web search | tavily.com |
-   | `GEMINI_API_KEY` | memory embeddings (optional: without it, memory is skipped and tasks still run) | aistudio.google.com |
+   | `GEMINI_API_KEY` | also memory embeddings (without it, memory is skipped and tasks still run) | aistudio.google.com |
+
+   `LLM_PROVIDER` picks who runs the agents: `auto` (the default) uses Groq when
+   `GROQ_API_KEY` is set and Gemini otherwise; `groq` or `gemini` forces one. The models
+   are `GROQ_MODEL` (default `llama-3.3-70b-versatile`) and `GEMINI_MODEL` (default
+   `gemini-3.5-flash-lite`).
 
    The Compose stack runs with `APP_ENV=production`, which refuses to start the
    backend with a JWT secret shorter than 32 characters or the development default.
@@ -80,7 +85,8 @@ Requirements: Docker with Compose v2.24 or newer.
    `APP_ENV` exported in your shell for host development cannot downgrade the stack;
    `AGENTFLOW_APP_ENV=development docker compose up -d` does so on purpose.
    Registration, login and the health check work without the API keys; running a
-   task needs at least Groq and Tavily.
+   task needs an LLM key and Tavily. Without an LLM key, creating a task answers 503 and
+   says which key to add.
 
 2. Start everything:
 
@@ -221,9 +227,10 @@ pause or the end.
    the sender; request changes loops back to the executor and pauses again; reject
    finishes as `rejected`.
 
-Provider hiccups: a Groq rate limit (429) or server error (5xx) is retried like a
-dropped connection, waiting for the provider's `Retry-After` (up to 60 s) or the
-usual backoff; after 3 retries the task fails with "The AI provider is busy".
+Provider hiccups: a rate limit (429) or server error (5xx) from Groq or Gemini is
+retried like a dropped connection, waiting for the delay the provider asks for (up to
+60 s) or the usual backoff; after 3 retries the task fails with "The AI provider is
+busy". A rejected or missing API key is not retried: the task fails at once and says so.
 
 Safety under redelivery: jobs are acknowledged late (`task_acks_late`, prefetch 1), so
 a crashed worker's job is delivered again. A session-level Postgres advisory lock per
@@ -384,7 +391,7 @@ decision gets 409 without a second email, and replay the event stream from 0.
 
 Evals (`backend/evals/`) run a fixed dataset of requests through the real agents up
 to the approval gate (no email is ever sent), score each report with an LLM judge,
-and record tokens and cost. They call Groq and Tavily, so they cost money, and run on
+and record tokens and cost. They call the LLM provider and Tavily, so they cost money, and run on
 demand, not in CI. They need the API keys in `backend/.env`:
 
 ```sh

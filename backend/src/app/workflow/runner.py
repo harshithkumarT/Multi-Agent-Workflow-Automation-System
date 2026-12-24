@@ -24,6 +24,12 @@ from typing import Any
 import groq
 import psycopg
 import redis.exceptions
+from langchain_core.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelRateLimitError,
+    ModelTimeoutError,
+)
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command, Interrupt
 from pydantic import ValidationError
@@ -34,7 +40,12 @@ from sqlalchemy.orm import Session
 from app import locks
 from app.db import get_sync_engine, psycopg_dsn, sync_session
 from app.events import emit_event
-from app.llm import LLMOutputError
+from app.llm import (
+    LLM_NOT_CONFIGURED_MESSAGE,
+    LLMAuthError,
+    LLMNotConfigured,
+    LLMOutputError,
+)
 from app.logging import bind
 from app.mailer import MailError, MailRejected
 from app.models import Approval, ApprovalStatus, Task, TaskStatus
@@ -55,6 +66,14 @@ class TaskBusy(Exception):
     """Another job holds the task's lock, and this job still has work to do."""
 
 
+# Rate limited (429) or a provider-side failure (5xx): worth waiting for. Groq's SDK
+# classes, and LangChain's provider-neutral ones, which the Gemini client raises.
+PROVIDER_BUSY_ERRORS: tuple[type[Exception], ...] = (
+    groq.RateLimitError,
+    groq.InternalServerError,
+    ModelRateLimitError,
+    ModelAPIError,
+)
 # Transient: the job is retried with backoff, and the task stays `running` meanwhile.
 RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
     OperationalError,
@@ -64,13 +83,15 @@ RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
     redis.exceptions.ConnectionError,
     redis.exceptions.TimeoutError,
     groq.APIConnectionError,
-    # Rate limited (429) or a provider-side failure (5xx): worth waiting for.
-    groq.RateLimitError,
-    groq.InternalServerError,
+    ModelConnectionError,
+    ModelTimeoutError,
+    *PROVIDER_BUSY_ERRORS,
 )
 # Retrying cannot help: the task fails and the job ends normally.
 DETERMINISTIC_ERRORS: tuple[type[Exception], ...] = (
     LLMOutputError,
+    LLMNotConfigured,
+    LLMAuthError,
     MailRejected,
     ResearchFailed,
     ApprovalMissing,
@@ -93,6 +114,8 @@ PROVIDER_BUSY_MESSAGE = (
 )
 USER_ERROR_MESSAGES = {
     "LLMOutputError": "The AI model returned output in an unexpected format, even after a retry.",
+    "LLMNotConfigured": LLM_NOT_CONFIGURED_MESSAGE,
+    "LLMAuthError": "The AI provider rejected the API key. Check it in backend/.env.",
     "MailError": "The email could not be sent because the mail server was unavailable.",
     "MailRejected": (
         "The mail server refused the email (for example, the recipient address does not "
@@ -100,8 +123,6 @@ USER_ERROR_MESSAGES = {
     ),
     "ApprovalMissing": "The approval for this task could not be found, so nothing was sent.",
     "SegmentError": "The task could not continue from where it stopped.",
-    "RateLimitError": PROVIDER_BUSY_MESSAGE,
-    "InternalServerError": PROVIDER_BUSY_MESSAGE,
 }
 NOT_FOUND = "not_found"
 _NOTHING_TO_RUN = object()
@@ -449,6 +470,8 @@ def user_error_message(error: BaseException) -> str:
     known = USER_ERROR_MESSAGES.get(type(error).__name__)
     if known is not None:
         return known
+    if isinstance(error, PROVIDER_BUSY_ERRORS):
+        return PROVIDER_BUSY_MESSAGE
     if isinstance(error, RETRYABLE_ERRORS):
         return UNAVAILABLE_MESSAGE
     return INTERNAL_ERROR_MESSAGE

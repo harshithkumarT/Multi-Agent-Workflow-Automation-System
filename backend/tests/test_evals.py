@@ -299,7 +299,7 @@ def test_missing_keys_fail_with_a_clear_message(tmp_path, capsys):
 
     assert exit_code == 2
     error = capsys.readouterr().err
-    assert "GROQ_API_KEY" in error and "TAVILY_API_KEY" in error
+    assert "GROQ_API_KEY or GEMINI_API_KEY" in error and "TAVILY_API_KEY" in error
     assert "Traceback" not in error
     assert not (tmp_path / "r.json").exists()
 
@@ -425,3 +425,32 @@ def test_results_are_written_after_every_row(db, tmp_path, monkeypatch):
 
     assert seen_before_row == [0, 1]
     assert len(json.loads(out.read_text(encoding="utf-8"))["rows"]) == 2
+
+
+def test_the_missing_key_message_names_the_chosen_provider(tmp_path, capsys, monkeypatch):
+    chosen = Settings(llm_provider="gemini", groq_api_key="g", tavily_api_key="t")
+    monkeypatch.setattr(run, "get_settings", lambda: chosen)
+
+    assert run.main(["--out", str(tmp_path / "r.json")]) == 2
+
+    error = capsys.readouterr().err
+    assert "GEMINI_API_KEY not set" in error
+    assert "GROQ_API_KEY" not in error and "TAVILY_API_KEY" not in error
+
+
+def test_the_cli_runs_on_gemini(db, tmp_path, monkeypatch):
+    from app.llm import GeminiLLM
+
+    used = []
+
+    def fake_evaluate(rows, llm, on_row=None):
+        used.append(llm)
+        raise ValueError("stop here")
+
+    chosen = Settings(gemini_api_key="m", tavily_api_key="t")
+    monkeypatch.setattr(run, "get_settings", lambda: chosen)
+    monkeypatch.setattr(run, "evaluate", fake_evaluate)
+
+    run.main(["--out", str(tmp_path / "r.json")])
+
+    assert isinstance(used[0], GeminiLLM)

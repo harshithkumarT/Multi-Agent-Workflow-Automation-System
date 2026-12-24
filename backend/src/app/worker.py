@@ -25,6 +25,7 @@ from sqlalchemy import and_, func, or_, select, true
 
 from app.config import get_settings
 from app.db import get_async_engine, get_sync_engine, sync_session
+from app.llm import LLM_NOT_CONFIGURED_MESSAGE, gemini_error_details, llm_configured
 from app.logging import configure_logging
 from app.models import Approval, ApprovalStatus, Task, TaskStatus
 from app.redis_client import get_sync_redis
@@ -132,11 +133,14 @@ def _deliveries(job: Job) -> int:
 def provider_retry_after(error: BaseException) -> float | None:
     """The provider's Retry-After in seconds, capped; None if it sent none (or junk).
 
-    Only the delta-seconds form is read; an HTTP date falls back to the backoff.
+    Groq sends a Retry-After header, of which only the delta-seconds form is read (an
+    HTTP date falls back to the backoff). Gemini sends `retryDelay: "7s"` in the body.
     """
-    if not isinstance(error, groq.APIStatusError):
-        return None
-    value = error.response.headers.get("retry-after")
+    if isinstance(error, groq.APIStatusError):
+        value = error.response.headers.get("retry-after")
+    else:
+        delays = [d["retryDelay"] for d in gemini_error_details(error) if "retryDelay" in d]
+        value = str(delays[0]).removesuffix("s") if delays else None
     try:
         seconds = float(value) if value is not None else None
     except ValueError:
@@ -350,6 +354,12 @@ def _configure_logging(**_: object) -> None:
 @worker_init.connect
 def _prepare_database(**_: object) -> None:
     setup_checkpointer()
+
+
+@worker_init.connect
+def _warn_without_llm_key(**_: object) -> None:
+    if not llm_configured():
+        logger.warning("%s Until then every task fails.", LLM_NOT_CONFIGURED_MESSAGE)
 
 
 @worker_process_init.connect

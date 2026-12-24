@@ -28,9 +28,9 @@ from pydantic import BaseModel, Field, ValidationError, computed_field
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import sync_session
-from app.llm import LLM, GroqLLM, set_llm_for_tests
+from app.llm import LLM, build_llm, set_llm_for_tests
 from app.memory import set_memory_store_for_tests
 from app.models import LlmCall
 from app.workflow.graph import build_graph
@@ -44,7 +44,6 @@ MIN_MEAN_RELEVANCE = 3.5
 DEFAULT_DATASET = Path(__file__).with_name("dataset.jsonl")
 RESULTS_DIR = Path(__file__).with_name("results")
 ERROR_CHARS = 500
-REQUIRED_KEYS = ("groq_api_key", "tavily_api_key")
 
 logger = logging.getLogger(__name__)
 
@@ -274,7 +273,7 @@ def evaluate(
     """
     parsed = [Row.model_validate(row) for row in rows]
     started_at = datetime.now(UTC)
-    model = get_settings().groq_model
+    model = getattr(llm, "model", type(llm).__name__)
     user_id = eval_user_id()
     results: list[RowResult] = []
 
@@ -340,13 +339,26 @@ def print_summary(report: Report) -> None:
     )
 
 
+def missing_keys(settings: Settings) -> list[str]:
+    """The API keys a run needs that are not set."""
+    missing = []
+    if settings.active_llm_provider is None:
+        chosen = settings.llm_provider
+        missing.append(
+            "GROQ_API_KEY or GEMINI_API_KEY" if chosen == "auto" else f"{chosen.upper()}_API_KEY"
+        )
+    if not settings.tavily_api_key:
+        missing.append("TAVILY_API_KEY")
+    return missing
+
+
 def cannot_start(message: str) -> int:
     print(f"evals: {message}", file=sys.stderr)
     return 2
 
 
 def main(argv: Sequence[str] | None = None, *, llm: LLM | None = None) -> int:
-    """The command line. `llm` replaces the Groq client, and its key check, in tests."""
+    """The command line. `llm` replaces the real client, and its key check, in tests."""
     parser = argparse.ArgumentParser(prog="python -m evals.run", description=__doc__)
     parser.add_argument("--out", type=Path, help="where to write the JSON report")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
@@ -360,12 +372,12 @@ def main(argv: Sequence[str] | None = None, *, llm: LLM | None = None) -> int:
     try:
         if llm is None:
             settings = get_settings()
-            missing = [key.upper() for key in REQUIRED_KEYS if not getattr(settings, key)]
+            missing = missing_keys(settings)
             if missing:
                 return cannot_start(
                     f"{' and '.join(missing)} not set; add to the environment or backend/.env"
                 )
-            llm = GroqLLM(settings)
+            llm = build_llm(settings)
         rows = load_rows(args.dataset)
         report = evaluate(rows, llm, on_row=lambda so_far: write_report(out, so_far))
         write_report(out, report)

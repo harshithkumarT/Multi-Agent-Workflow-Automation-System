@@ -13,6 +13,7 @@ from sqlalchemy import exists, func, select, tuple_, update
 from app import worker
 from app.deps import CurrentUser, DbSession, OwnedTask
 from app.events import emit_event_async
+from app.llm import LLM_NOT_CONFIGURED_MESSAGE, llm_configured
 from app.models import (
     Approval,
     ApprovalStatus,
@@ -142,6 +143,9 @@ async def create_task(
     ] = None,
 ) -> Task:
     """Queue a task. A repeat with the same Idempotency-Key within 24 h returns the first."""
+    if not llm_configured():
+        # Queued, it could only fail; refused here, nothing is created or claimed.
+        raise HTTPException(status_code=503, detail=LLM_NOT_CONFIGURED_MESSAGE)
     task_id = uuid.uuid4()
     claim = None
     if idempotency_key is not None:
