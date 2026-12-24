@@ -22,3 +22,6 @@ out/
 # OS files
 .DS_Store
 Thumbs.db
+# Evaluation reports
+backend/evals/results/*
+!backend/evals/results/.gitkeep
