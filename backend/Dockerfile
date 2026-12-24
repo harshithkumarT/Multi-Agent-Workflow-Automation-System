@@ -46,4 +46,6 @@ EXPOSE 8000
 
 # The API by default. Migrations run separately, once, before it starts (the
 # `migrate` service in docker-compose.yml); the worker and beat override the command.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# On stop, open SSE streams get 5 s before they are closed; browsers reconnect with
+# Last-Event-ID and miss nothing.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]
