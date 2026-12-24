@@ -2,7 +2,8 @@ import psycopg
 import pytest
 from sqlalchemy import text
 
-from app.db import async_session, dispose_engines, psycopg_dsn
+from app.db import async_session, dispose_engines, psycopg_dsn, sync_session
+from app.models import User
 
 
 def test_sync_session_uses_the_test_database(db):
@@ -58,5 +59,15 @@ def test_flushing_the_development_redis_database_is_refused(url):
         require_test_redis(url)
 
 
-def test_the_client_fixture_cleans_up_database_rows(client, request):
-    assert "clean_database" in request.fixturenames
+@pytest.fixture
+def leaves_no_rows():
+    """Request this before `client`: it is then torn down after the client's cleanup."""
+    yield
+    with sync_session() as session:
+        assert session.scalar(text("SELECT count(*) FROM users")) == 0
+
+
+async def test_the_client_fixture_cleans_up_database_rows(leaves_no_rows, client):
+    async with async_session() as session:
+        session.add(User(email="leftover@example.com", password_hash="not-a-real-hash"))
+        await session.commit()

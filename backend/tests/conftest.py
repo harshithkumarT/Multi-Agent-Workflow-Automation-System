@@ -16,6 +16,7 @@ os.environ.update(
     FRONTEND_ORIGIN="http://localhost:3000",
     JWT_SECRET="test-secret-not-used-anywhere-else",
     JWT_TTL_MINUTES="60",
+    TRUSTED_PROXY_COUNT="0",
     GROQ_API_KEY="",
     GROQ_MODEL="llama-3.3-70b-versatile",
     GEMINI_API_KEY="",
@@ -35,6 +36,7 @@ from sqlalchemy import text  # noqa: E402
 
 from app.config import BACKEND_DIR, Settings, get_settings  # noqa: E402
 from app.db import dispose_engines, sync_session  # noqa: E402
+from app.redis_client import close_redis  # noqa: E402
 
 # Tests never read the developer's secrets file.
 Settings.model_config["env_file"] = None
@@ -114,7 +116,32 @@ async def client(settings, clean_database):
         yield http_client
 
     # Pooled connections belong to this test's event loop.
+    await close_redis()
     await dispose_engines()
     # Redis db 1 is reserved for tests; keep counters and queues from leaking.
     with redis.Redis.from_url(settings.redis_url) as test_redis:
         test_redis.flushdb()
+
+
+@pytest.fixture
+async def auth_client(client):
+    """Factory: `await auth_client(email)` is a new client logged in as that new user."""
+    from app.main import app
+
+    opened: list[httpx.AsyncClient] = []
+
+    async def log_in(email: str) -> httpx.AsyncClient:
+        # An address per user, so creating many does not hit the per-IP limits.
+        address = (f"10.0.0.{len(opened) + 1}", 50000)
+        user_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=address), base_url="http://test"
+        )
+        opened.append(user_client)
+        credentials = {"email": email, "password": "test-password-123"}
+        (await user_client.post("/auth/register", json=credentials)).raise_for_status()
+        (await user_client.post("/auth/login", json=credentials)).raise_for_status()
+        return user_client
+
+    yield log_in
+    for user_client in opened:
+        await user_client.aclose()

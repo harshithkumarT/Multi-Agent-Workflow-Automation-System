@@ -114,6 +114,21 @@ async def test_async_update_does_not_lazy_load_server_values(db):
         await dispose_engines()
 
 
+def test_clearing_a_json_result_stores_sql_null(db):
+    task = new_task(db, result={"report": "done"})
+    effect = side_effect(task, "null-key")
+    effect.result = {"sent": True}
+    db.add(effect)
+    db.commit()
+
+    task.result = None
+    effect.result = None
+    db.commit()
+
+    assert db.scalar(select(Task.id).where(Task.result.is_(None))) == task.id
+    assert db.scalar(select(SideEffect.id).where(SideEffect.result.is_(None))) == effect.id
+
+
 def test_duplicate_idempotency_key_is_rejected(db):
     task = new_task(db)
     db.add(side_effect(task, "same-key"))
