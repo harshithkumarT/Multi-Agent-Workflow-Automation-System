@@ -1,0 +1,122 @@
+"""The sender node: the workflow's only side effect, run at most once per approval.
+
+Each side effect has a row in `side_effects` with a unique idempotency key. The row
+is locked while the action runs, so a concurrent caller with the same key waits and
+then finds it `done`. A failed action is recorded as `failed` and runs again on the
+next call. One gap remains: if the process dies after the SMTP server accepted the
+message but before `done` is committed, a retry sends it again; the Message-ID is the
+key, so a receiver can drop the duplicate.
+"""
+
+import logging
+import uuid
+from collections.abc import Callable
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from app.db import sync_session
+from app.events import emit_event
+from app.mailer import send_email
+from app.models import Approval, ApprovalStatus, SideEffect, SideEffectStatus, Task
+from app.workflow.state import WorkflowState
+
+logger = logging.getLogger(__name__)
+
+
+class ApprovalMissing(Exception):
+    """The decision does not match an approved approval of this task."""
+
+
+def run_side_effect(
+    session: Session,
+    *,
+    task_id: uuid.UUID,
+    key: str,
+    kind: str,
+    action: Callable[[], dict],
+) -> dict:
+    """Run `action` once for `key` and return its result; later calls return the stored one."""
+    session.execute(
+        insert(SideEffect)
+        .values(task_id=task_id, idempotency_key=key, kind=kind)
+        .on_conflict_do_nothing(index_elements=["idempotency_key"])
+    )
+    session.commit()
+
+    row = session.scalars(
+        select(SideEffect)
+        .where(SideEffect.idempotency_key == key)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
+    if row.status == SideEffectStatus.DONE:
+        session.commit()  # release the lock
+        return row.result or {}
+
+    try:
+        result = action()
+    except BaseException as error:
+        try:
+            row.status = SideEffectStatus.FAILED
+            row.result = {"error": f"{type(error).__name__}: {error}"}
+            row.completed_at = None
+            session.commit()
+        except Exception:
+            # Never mask the action's error; rolling back releases the lock.
+            logger.exception("could not record failed side effect %s", key)
+            session.rollback()
+        raise
+
+    row.status = SideEffectStatus.DONE
+    row.result = result
+    row.completed_at = func.now()
+    session.commit()
+    emit_event(session, task_id, "side_effect.done", "sender", {"kind": kind, "key": key})
+    return result
+
+
+def approved_approval(session: Session, task_id: uuid.UUID, approval_id: str) -> Approval:
+    try:
+        approval_uuid = uuid.UUID(approval_id)
+    except (TypeError, ValueError):
+        raise ApprovalMissing(f"approval id {approval_id!r} is not valid") from None
+    approval = session.scalar(
+        select(Approval).where(
+            Approval.id == approval_uuid,
+            Approval.task_id == task_id,
+            Approval.status == ApprovalStatus.APPROVED,
+        )
+    )
+    if approval is None:
+        raise ApprovalMissing(f"no approved approval {approval_id} for task {task_id}")
+    return approval
+
+
+def sender(state: WorkflowState) -> dict:
+    decision = state.get("decision") or {}
+    if decision.get("status") != "approved":
+        # Not `assert`: this check must survive python -O.
+        raise AssertionError(f"sender reached with decision {decision.get('status')!r}")
+    task_id = uuid.UUID(state["task_id"])
+
+    with sync_session() as session:
+        approval = approved_approval(session, task_id, decision.get("approval_id"))
+        # Send exactly what the human saw, to the address the user gave; never model output.
+        subject = approval.payload["email_subject"]
+        body = approval.payload["email_body"]
+        recipient = session.scalars(select(Task.recipient_email).where(Task.id == task_id)).one()
+        session.commit()
+        emit_event(session, task_id, "agent.started", "sender", {})
+
+        key = f"{task_id}:send_email:{approval.id}"
+        message_id = f"<{key}@agentflow>"
+
+        def send() -> dict:
+            send_email(to=recipient, subject=subject, body=body, message_id=message_id)
+            return {"to": recipient, "message_id": message_id}
+
+        result = run_side_effect(session, task_id=task_id, key=key, kind="send_email", action=send)
+        emit_event(session, task_id, "agent.completed", "sender", {"message_id": message_id})
+    return {"send_result": result}

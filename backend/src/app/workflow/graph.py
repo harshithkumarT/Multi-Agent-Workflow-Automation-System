@@ -18,12 +18,8 @@ from app.workflow.nodes import (
     route_after_gate,
     route_after_review,
 )
+from app.workflow.sender import sender
 from app.workflow.state import WorkflowState
-
-
-def sender(state: WorkflowState) -> dict:
-    """Placeholder until the real sender exists; it sends nothing."""
-    return {"send_result": {"stub": True}}
 
 
 def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
