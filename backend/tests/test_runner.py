@@ -869,3 +869,77 @@ def test_research_that_fails_every_tool_call_gets_a_readable_message(db, task, l
     assert failed.error == "The research step failed: every search attempt failed."
     assert "provider down" not in failed.error
     assert failed_event_error(db, task) == failed.error
+
+
+def groq_error(cls, status: int, retry_after: str | None = None):
+    import groq
+    import httpx
+
+    headers = {"retry-after": retry_after} if retry_after is not None else {}
+    response = httpx.Response(
+        status,
+        headers=headers,
+        request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+    )
+    assert issubclass(cls, groq.APIStatusError)
+    return cls("provider says no", response=response, body=None)
+
+
+def test_a_rate_limited_model_call_is_retried_after_the_providers_delay(db, task, llm, outbox):
+    import groq
+
+    from app.worker import run_task
+
+    llm(happy_script(planner=[groq_error(groq.RateLimitError, 429, "7"), plan()]))
+    delays: list = []
+
+    status = deliver(run_task, str(task.id), between_retries=lambda r: delays.append(r.when))
+
+    assert status == "awaiting_approval"
+    assert delays == [7]
+    assert "task.failed" not in event_types(db, task)
+
+
+def test_a_provider_server_error_is_retried(db, task, llm, outbox):
+    import groq
+
+    from app.worker import run_task
+
+    llm(happy_script(planner=[groq_error(groq.InternalServerError, 503), plan()]))
+
+    assert deliver(run_task, str(task.id)) == "awaiting_approval"
+
+
+def test_a_provider_that_stays_busy_fails_the_task_with_a_friendly_message(db, task, llm, outbox):
+    import groq
+
+    from app.worker import run_task
+
+    llm(happy_script(planner=[groq_error(groq.RateLimitError, 429) for _ in range(4)]))
+
+    with pytest.raises(groq.RateLimitError):
+        deliver(run_task, str(task.id))
+
+    failed = fresh_task(db, task)
+    assert failed.status == TaskStatus.FAILED
+    assert failed.error == (
+        "The AI provider is busy. The task was retried but could not finish; "
+        "please try again shortly."
+    )
+    assert "provider says no" not in failed.error
+    assert event_types(db, task).count("task.failed") == 1
+
+
+@pytest.mark.parametrize(
+    "retry_after, expected",
+    [("7", 7), ("2.5", 2.5), ("1000", 60), ("0", 0), (None, None), ("soon", None)],
+)
+def test_retry_after_is_honoured_and_capped(retry_after, expected):
+    import groq
+
+    from app.worker import provider_retry_after
+
+    error = groq_error(groq.RateLimitError, 429, retry_after)
+
+    assert provider_retry_after(error) == expected
+    assert provider_retry_after(MailError("down")) is None

@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Callable
 from datetime import timedelta
 
+import groq
 from celery import Celery
 from celery import Task as Job
 from celery.signals import setup_logging, worker_init, worker_process_init
@@ -42,6 +43,8 @@ from app.workflow.runner import (
 MAX_RETRIES = 3
 RETRY_BACKOFF_FACTOR_SECONDS = 10
 RETRY_BACKOFF_MAX_SECONDS = 300
+# A provider's Retry-After is honoured up to this; longer waits use the backoff.
+MAX_RETRY_AFTER_SECONDS = 60
 # Enough to outlast the longest segment another job can be running (task_time_limit).
 MAX_BUSY_RETRIES = 300
 BUSY_COUNTDOWN_SECONDS = 2
@@ -116,6 +119,24 @@ def _deliveries(job: Job) -> int:
     return int(count)
 
 
+def provider_retry_after(error: BaseException) -> float | None:
+    """The provider's Retry-After in seconds, capped; None if it sent none (or junk).
+
+    Only the delta-seconds form is read; an HTTP date falls back to the backoff.
+    """
+    if not isinstance(error, groq.APIStatusError):
+        return None
+    value = error.response.headers.get("retry-after")
+    try:
+        seconds = float(value) if value is not None else None
+    except ValueError:
+        return None
+    if seconds is None or seconds < 0 or seconds != seconds:  # NaN
+        return None
+    seconds = min(seconds, MAX_RETRY_AFTER_SECONDS)
+    return int(seconds) if seconds.is_integer() else seconds
+
+
 def _fail_poisoned(job: Job, task_id: uuid.UUID, busy_retries: int) -> str:
     """Fail the task of a message that keeps killing its worker; retry if that fails."""
     try:
@@ -157,12 +178,14 @@ def _attempt(
     except RETRYABLE_ERRORS as error:
         if failures >= MAX_RETRIES:
             raise  # run_segment has marked the task failed
-        countdown = get_exponential_backoff_interval(
-            factor=RETRY_BACKOFF_FACTOR_SECONDS,
-            retries=failures,
-            maximum=RETRY_BACKOFF_MAX_SECONDS,
-            full_jitter=True,
-        )
+        countdown = provider_retry_after(error)
+        if countdown is None:
+            countdown = get_exponential_backoff_interval(
+                factor=RETRY_BACKOFF_FACTOR_SECONDS,
+                retries=failures,
+                maximum=RETRY_BACKOFF_MAX_SECONDS,
+                full_jitter=True,
+            )
         raise job.retry(
             exc=error, countdown=countdown, kwargs={"busy_retries": busy_retries}
         ) from error

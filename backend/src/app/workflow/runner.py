@@ -62,6 +62,9 @@ RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
     redis.exceptions.ConnectionError,
     redis.exceptions.TimeoutError,
     groq.APIConnectionError,
+    # Rate limited (429) or a provider-side failure (5xx): worth waiting for.
+    groq.RateLimitError,
+    groq.InternalServerError,
 )
 # Retrying cannot help: the task fails and the job ends normally.
 DETERMINISTIC_ERRORS: tuple[type[Exception], ...] = (
@@ -82,11 +85,16 @@ ERROR_EVENT_CHARS = 500
 # connection strings or prompt fragments, so it is logged and never stored.
 INTERNAL_ERROR_MESSAGE = "An internal error stopped this task."
 UNAVAILABLE_MESSAGE = "A service this task depends on was unavailable. Try again later."
+PROVIDER_BUSY_MESSAGE = (
+    "The AI provider is busy. The task was retried but could not finish; please try again shortly."
+)
 USER_ERROR_MESSAGES = {
     "LLMOutputError": "The AI model returned output in an unexpected format, even after a retry.",
     "MailError": "The email could not be sent because the mail server was unavailable.",
     "ApprovalMissing": "The approval for this task could not be found, so nothing was sent.",
     "SegmentError": "The task could not continue from where it stopped.",
+    "RateLimitError": PROVIDER_BUSY_MESSAGE,
+    "InternalServerError": PROVIDER_BUSY_MESSAGE,
 }
 NOT_FOUND = "not_found"
 _NOTHING_TO_RUN = object()
