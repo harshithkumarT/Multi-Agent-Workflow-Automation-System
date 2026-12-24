@@ -152,6 +152,34 @@ SMTP_PASSWORD=...
 To deploy for real, terminate TLS at (or in front of) the edge; the session cookie is
 `Secure` in production.
 
+### Using Neon (or any managed Postgres)
+
+The `postgres` service is the local database for development and tests (its init
+script also creates `agentflow_test`). The backend services use it only when
+`backend/.env` sets no `DATABASE_URL`; the default lives in `backend/docker/compose.env`,
+which `backend/.env` overrides. To use Neon:
+
+1. In the Neon console, copy the **direct** connection string: turn *Connection
+   pooling* off, so the host has no `-pooler` in it. The pooled endpoint runs
+   PgBouncer in transaction mode, which breaks the session advisory lock that keeps
+   two jobs off one task and LangGraph's checkpointer, so the app refuses a `-pooler`
+   host at startup with an explanation.
+2. Put it in `backend/.env` as `DATABASE_URL`. Keep `?sslmode=require` (and
+   `channel_binding=require` if Neon includes it); the `postgresql://` and
+   `postgres://` forms are both accepted. If the password contains `$`, quote the value
+   in single quotes.
+3. `docker compose up --build -d`. The `migrate` service applies the migrations on the
+   first start; migration 0001 runs `CREATE EXTENSION IF NOT EXISTS vector` (pgvector
+   0.8 or newer). The local `postgres` container still starts, for tests and
+   `backend-dev`; tests always use the local `agentflow_test` database.
+
+Connections: Neon suspends an idle compute after about 5 minutes, so pooled
+connections are checked before use (`pool_pre_ping`) and replaced after 4 minutes.
+Each process (the api, each of the worker's 4 processes, beat) keeps up to 10
+pooled connections, plus one per running segment for its task lock and checkpointer,
+so the stack can open up to about 70 at peak. Keep that under your plan's connection
+limit (or lower `--concurrency`).
+
 ## Local development
 
 All backend commands run from `backend/` with uv. On the original development

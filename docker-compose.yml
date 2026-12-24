@@ -13,7 +13,8 @@ x-backend: &backend
     context: ./backend
   image: agentflow-backend
   env_file:
-    # Container defaults (Mailpit for SMTP), then backend/.env, whose values win.
+    # Container defaults (the local postgres, Mailpit), then backend/.env, whose
+    # values win: a DATABASE_URL there (for example Neon) replaces the local database.
     - path: ./backend/docker/compose.env
     - path: ./backend/.env
       required: false
@@ -23,9 +24,8 @@ x-backend: &backend
     # AGENTFLOW_APP_ENV, not APP_ENV, so an APP_ENV exported in the shell for host
     # development cannot downgrade the stack by accident.
     APP_ENV: ${AGENTFLOW_APP_ENV:-production}
-    # Service addresses inside the Compose network; they replace backend/.env's
-    # localhost values, which are for running on the host.
-    DATABASE_URL: postgresql+psycopg://agentflow:agentflow@postgres:5432/agentflow
+    # The Compose network's Redis; replaces backend/.env's localhost value, which is
+    # for running on the host.
     REDIS_URL: redis://redis:6379/0
     FRONTEND_ORIGIN: http://localhost:8080
   restart: unless-stopped

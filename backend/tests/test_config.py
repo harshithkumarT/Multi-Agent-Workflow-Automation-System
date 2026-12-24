@@ -41,6 +41,31 @@ def test_hosted_postgres_urls_are_pointed_at_psycopg(clean_env, scheme):
     assert settings.database_url == "postgresql+psycopg://u:p%40ss@db.example:5432/app"
 
 
+NEON_DIRECT = "ep-cool-name-a1b2c3d4.us-east-2.aws.neon.tech"
+
+
+@pytest.mark.parametrize("scheme", ["postgres", "postgresql"])
+def test_managed_postgres_urls_keep_their_tls_parameters(clean_env, scheme):
+    url = f"{scheme}://u:p@{NEON_DIRECT}/neondb?sslmode=require&channel_binding=require"
+
+    settings = Settings(_env_file=None, database_url=url)
+
+    assert settings.database_url == (
+        f"postgresql+psycopg://u:p@{NEON_DIRECT}/neondb?sslmode=require&channel_binding=require"
+    )
+
+
+@pytest.mark.parametrize(
+    "host", ["ep-cool-name-a1b2c3d4-pooler.us-east-2.aws.neon.tech", "EP-X-POOLER.example.com"]
+)
+def test_a_pooled_connection_string_is_refused(clean_env, host):
+    # Transaction-mode PgBouncer breaks session advisory locks and the checkpointer.
+    with pytest.raises(ValidationError, match="direct") as error:
+        Settings(_env_file=None, database_url=f"postgresql://u:secret-pw@{host}/neondb")
+
+    assert "secret-pw" not in str(error.value)
+
+
 @pytest.mark.parametrize("secret", ["dev-insecure-secret-change-me", "too-short"])
 def test_production_refuses_a_weak_jwt_secret(clean_env, secret):
     with pytest.raises(ValidationError, match="JWT_SECRET"):
