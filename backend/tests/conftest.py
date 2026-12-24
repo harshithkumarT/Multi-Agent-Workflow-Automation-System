@@ -2,10 +2,10 @@ import asyncio
 import os
 import sys
 
-# Must happen before anything imports `app`. Real environment variables beat
-# backend/.env, so every setting is pinned here: tests can never reach the
-# developer's database or use a real API key. TEST_DATABASE_URL and
-# TEST_REDIS_URL exist for CI and containers, where the services are not on localhost.
+# Must happen before anything imports `app`. Every setting is pinned here (and
+# backend/.env is switched off below), so tests can never reach the developer's
+# database or use a real API key. The TEST_* overrides exist for CI and
+# containers, where the services are not on localhost.
 os.environ.update(
     APP_ENV="test",
     DATABASE_URL=os.environ.get(
@@ -20,7 +20,7 @@ os.environ.update(
     GROQ_MODEL="llama-3.3-70b-versatile",
     GEMINI_API_KEY="",
     TAVILY_API_KEY="",
-    SMTP_HOST="localhost",
+    SMTP_HOST=os.environ.get("TEST_SMTP_HOST", "localhost"),
     SMTP_PORT="1025",
     SMTP_FROM="agentflow@localhost",
     EMBEDDING_DIM="768",
@@ -31,9 +31,11 @@ import pytest  # noqa: E402
 import redis  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from app.config import get_settings  # noqa: E402
+from app.config import Settings, get_settings  # noqa: E402
 from app.db import dispose_engines, sync_session  # noqa: E402
 
+# Tests never read the developer's secrets file.
+Settings.model_config["env_file"] = None
 get_settings.cache_clear()
 
 # Migration bookkeeping (Alembic, LangGraph checkpointer) describes the schema,
