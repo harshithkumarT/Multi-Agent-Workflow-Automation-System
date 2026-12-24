@@ -162,3 +162,94 @@ async def test_register_create_approve_complete_and_replay(client, eager_celery,
     assert types.index("approval.requested") < types.index("approval.decided")
     assert ids == sorted(set(ids)), f"ids are not strictly increasing: {ids}"
     assert all(json.loads(event["data"])["id"] == event["id"] for event in events)
+
+
+async def test_cancel_while_the_email_is_being_sent_is_409_and_the_task_completes(
+    auth_client, enqueued, fakes
+):
+    import threading
+
+    from sqlalchemy import select
+
+    from app.db import sync_session
+    from app.models import TaskEvent
+    from app.workflow.runner import resume_decision, run_segment
+
+    sending, release = threading.Event(), threading.Event()
+    outbox: list[dict] = []
+
+    def slow_mailer(**message):
+        sending.set()
+        assert release.wait(10), "the test never released the send"
+        outbox.append(message)
+
+    http = await auth_client(f"{uuid.uuid4()}@example.com")
+    created = await http.post(
+        "/tasks", json={"prompt": "Compare agent frameworks", "recipient_email": RECIPIENT}
+    )
+    task_id = created.json()["id"]
+    assert await asyncio.to_thread(run_segment, uuid.UUID(task_id)) == "awaiting_approval"
+    approval_id = (await http.get(f"/tasks/{task_id}")).json()["pending_approval"]["id"]
+    decided = await http.post(f"/approvals/{approval_id}/decision", json={"decision": "approved"})
+    assert decided.status_code == 200
+
+    set_mailer_for_tests(slow_mailer)
+    resume = resume_decision(uuid.UUID(task_id), approval_id)
+    segment = asyncio.create_task(asyncio.to_thread(run_segment, uuid.UUID(task_id), resume=resume))
+    assert await asyncio.to_thread(sending.wait, 10)
+
+    cancel = asyncio.create_task(http.post(f"/tasks/{task_id}/cancel"))
+    await asyncio.sleep(0.5)
+    assert not cancel.done()  # it waits for the send to finish, on the task's row lock
+    release.set()
+    response = await cancel
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "The email has already been sent; this task can no longer be cancelled."
+    }
+    assert await segment == "completed"
+    assert (await http.get(f"/tasks/{task_id}")).json()["status"] == "completed"
+    assert len(outbox) == 1
+    with sync_session() as session:
+        types = list(
+            session.scalars(
+                select(TaskEvent.type)
+                .where(TaskEvent.task_id == uuid.UUID(task_id))
+                .order_by(TaskEvent.id)
+            )
+        )
+    assert types[-1] == "task.completed"
+    assert "task.cancelled" not in types
+
+
+async def test_cancel_after_the_email_was_sent_is_409(auth_client, enqueued, db):
+    """A segment that sent the email but died before finishing leaves a done side effect."""
+    from sqlalchemy import update
+
+    from app.models import SideEffect, SideEffectStatus, Task, TaskStatus
+
+    http = await auth_client(f"{uuid.uuid4()}@example.com")
+    created = await http.post(
+        "/tasks", json={"prompt": "Compare agent frameworks", "recipient_email": RECIPIENT}
+    )
+    task_id = uuid.UUID(created.json()["id"])
+    db.execute(update(Task).where(Task.id == task_id).values(status=TaskStatus.RUNNING))
+    db.add(
+        SideEffect(
+            task_id=task_id,
+            idempotency_key=f"{task_id}:send_email:{uuid.uuid4()}",
+            kind="send_email",
+            status=SideEffectStatus.DONE,
+            result={"message_id": "<m@agentflow>"},
+        )
+    )
+    db.commit()
+
+    response = await http.post(f"/tasks/{task_id}/cancel")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "The email has already been sent; this task can no longer be cancelled."
+    )
+    assert (await http.get(f"/tasks/{task_id}")).json()["status"] == "running"

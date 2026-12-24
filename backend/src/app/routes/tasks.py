@@ -8,12 +8,20 @@ from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, select, tuple_, update
+from sqlalchemy import exists, func, select, tuple_, update
 
 from app import worker
 from app.deps import CurrentUser, DbSession, OwnedTask
 from app.events import emit_event_async
-from app.models import Approval, ApprovalStatus, Task, TaskStatus, User
+from app.models import (
+    Approval,
+    ApprovalStatus,
+    SideEffect,
+    SideEffectStatus,
+    Task,
+    TaskStatus,
+    User,
+)
 from app.pagination import (
     DEFAULT_PAGE_SIZE,
     MAX_CURSOR_LENGTH,
@@ -34,6 +42,7 @@ IDEMPOTENCY_CLAIM_TTL_SECONDS = 60
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 CANCELLABLE = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.AWAITING_APPROVAL)
+EMAIL_ALREADY_SENT = "The email has already been sent; this task can no longer be cancelled."
 
 logger = logging.getLogger(__name__)
 
@@ -210,22 +219,39 @@ async def get_task(task: OwnedTask, db: DbSession) -> TaskDetail:
 
 @router.post("/{task_id}/cancel", response_model=TaskOut)
 async def cancel_task(task_id: uuid.UUID, user: CurrentUser, db: DbSession) -> Task:
-    """Cancel an unfinished task; a pending approval is rejected with it."""
-    # Ownership is part of the guarded UPDATE (not get_owned_task) so the check and the
-    # status change are one atomic step.
-    # Guarded by the status, so it cannot race a decision or the worker's own updates.
+    """Cancel an unfinished task; a pending approval is rejected with it.
+
+    The task's row is locked first, so this waits for a sender that holds it. Once the
+    email has been sent (a `done` side effect), cancelling would only hide a delivered
+    email, so it is refused with 409 and nothing changes.
+    """
+    # Ownership is part of the locked SELECT (not get_owned_task), so the check and the
+    # status change happen under one row lock, ordered against decisions, the worker's
+    # status writes and the sender.
     task = await db.scalar(
-        update(Task)
-        .where(Task.id == task_id, Task.user_id == user.id, Task.status.in_(CANCELLABLE))
-        .values(status=TaskStatus.CANCELLED)
-        .returning(Task)
+        select(Task)
+        .where(Task.id == task_id, Task.user_id == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if task is None:
-        exists = await db.scalar(select(Task.id).where(Task.id == task_id, Task.user_id == user.id))
         await db.rollback()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="Task not found")
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status not in CANCELLABLE:
+        await db.rollback()
         raise HTTPException(status_code=409, detail="The task has already finished")
+    email_sent = await db.scalar(
+        select(
+            exists().where(
+                SideEffect.task_id == task_id, SideEffect.status == SideEffectStatus.DONE
+            )
+        )
+    )
+    if email_sent:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=EMAIL_ALREADY_SENT)
+    task.status = TaskStatus.CANCELLED
+    await db.flush()
     await db.execute(
         update(Approval)
         .where(Approval.task_id == task_id, Approval.status == ApprovalStatus.PENDING)

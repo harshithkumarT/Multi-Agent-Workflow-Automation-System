@@ -73,7 +73,11 @@ def run_side_effect(
         session.commit()  # release the lock
         return row.result or {}
 
-    task_status = session.scalar(select(Task.status).where(Task.id == task_id).with_for_update())
+    # FOR NO KEY UPDATE: conflicts with cancel's FOR UPDATE (so a cancel waits for the
+    # outcome) but not with inserts of rows that reference the task (events).
+    task_status = session.scalar(
+        select(Task.status).where(Task.id == task_id).with_for_update(key_share=True)
+    )
     if task_status == TaskStatus.CANCELLED:
         session.commit()  # release the locks; the row stays pending and never runs
         raise TaskCancelled(f"task {task_id} was cancelled; {kind} not run")

@@ -193,9 +193,10 @@ export default function TaskView({ id }: { id: string }) {
       setNotice({ text: "Task cancelled.", kind: "cancel", approvalId: null });
       notifyApprovalsChanged();
     } catch (err) {
+      // 409: the task finished, or its email has already been sent; the API says which.
       setCancelError(
         err instanceof ApiError && err.status === 409
-          ? "The task has already finished, so it cannot be cancelled."
+          ? err.message || "The task has already finished, so it cannot be cancelled."
           : errorMessage(err),
       );
     } finally {
