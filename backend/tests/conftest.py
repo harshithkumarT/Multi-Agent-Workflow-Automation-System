@@ -1,0 +1,91 @@
+import asyncio
+import os
+import sys
+
+# Must happen before anything imports `app`. Real environment variables beat
+# backend/.env, so every setting is pinned here: tests can never reach the
+# developer's database or use a real API key. TEST_DATABASE_URL and
+# TEST_REDIS_URL exist for CI and containers, where the services are not on localhost.
+os.environ.update(
+    APP_ENV="test",
+    DATABASE_URL=os.environ.get(
+        "TEST_DATABASE_URL",
+        "postgresql+psycopg://agentflow:agentflow@localhost:5433/agentflow_test",
+    ),
+    REDIS_URL=os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/1"),
+    FRONTEND_ORIGIN="http://localhost:3000",
+    JWT_SECRET="test-secret-not-used-anywhere-else",
+    JWT_TTL_MINUTES="60",
+    GROQ_API_KEY="",
+    GROQ_MODEL="llama-3.3-70b-versatile",
+    GEMINI_API_KEY="",
+    TAVILY_API_KEY="",
+    SMTP_HOST="localhost",
+    SMTP_PORT="1025",
+    SMTP_FROM="agentflow@localhost",
+    EMBEDDING_DIM="768",
+)
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+import redis  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+
+from app.config import get_settings  # noqa: E402
+from app.db import dispose_engines, sync_session  # noqa: E402
+
+get_settings.cache_clear()
+
+# Migration bookkeeping (Alembic, LangGraph checkpointer) describes the schema,
+# not test data, so it survives between tests.
+KEEP_TABLES = ("alembic_version", "checkpoint_migrations")
+
+if sys.platform == "win32":
+    # psycopg's async mode cannot run on the Windows default (Proactor) loop.
+    def pytest_asyncio_loop_factories(config, item):
+        return {"selector": asyncio.SelectorEventLoop}
+
+
+def truncate_all_tables() -> None:
+    with sync_session() as session:
+        database = session.scalar(text("SELECT current_database()"))
+        if not database.endswith("_test"):
+            raise RuntimeError(f"refusing to truncate non-test database {database!r}")
+        tables = session.scalars(
+            text(
+                "SELECT quote_ident(tablename) FROM pg_tables "
+                "WHERE schemaname = 'public' AND tablename <> ALL(:keep)"
+            ),
+            {"keep": list(KEEP_TABLES)},
+        ).all()
+        if tables:
+            session.execute(text(f"TRUNCATE {', '.join(tables)} RESTART IDENTITY CASCADE"))
+            session.commit()
+
+
+@pytest.fixture
+def settings():
+    return get_settings()
+
+
+@pytest.fixture
+def db():
+    with sync_session() as session:
+        yield session
+    truncate_all_tables()
+
+
+@pytest.fixture
+async def client(settings):
+    from app.main import app
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as http_client:
+        yield http_client
+
+    # Pooled connections belong to this test's event loop.
+    await dispose_engines()
+    # Redis db 1 is reserved for tests; keep counters and queues from leaking.
+    with redis.Redis.from_url(settings.redis_url) as test_redis:
+        test_redis.flushdb()
