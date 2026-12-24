@@ -35,7 +35,7 @@ from app.db import get_sync_engine, psycopg_dsn, sync_session
 from app.events import emit_event
 from app.llm import LLMOutputError
 from app.logging import bind
-from app.mailer import MailError
+from app.mailer import MailError, MailRejected
 from app.models import Approval, ApprovalStatus, Task, TaskStatus
 from app.workflow.graph import build_graph
 from app.workflow.nodes import ResearchFailed
@@ -69,6 +69,7 @@ RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
 # Retrying cannot help: the task fails and the job ends normally.
 DETERMINISTIC_ERRORS: tuple[type[Exception], ...] = (
     LLMOutputError,
+    MailRejected,
     ResearchFailed,
     ApprovalMissing,
     ValidationError,
@@ -91,6 +92,10 @@ PROVIDER_BUSY_MESSAGE = (
 USER_ERROR_MESSAGES = {
     "LLMOutputError": "The AI model returned output in an unexpected format, even after a retry.",
     "MailError": "The email could not be sent because the mail server was unavailable.",
+    "MailRejected": (
+        "The mail server refused the email (for example, the recipient address does not "
+        "exist or the sender is not allowed), so it was not sent."
+    ),
     "ApprovalMissing": "The approval for this task could not be found, so nothing was sent.",
     "SegmentError": "The task could not continue from where it stopped.",
     "RateLimitError": PROVIDER_BUSY_MESSAGE,
