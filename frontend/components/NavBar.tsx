@@ -3,10 +3,15 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { api, APPROVALS_CHANGED, errorMessage, loginUrl, onUnauthorized } from "@/lib/api";
-import ThemeToggle from "./ThemeToggle";
+import {
+  api,
+  APPROVALS_CHANGED,
+  errorMessage,
+  isPublicPage,
+  loginUrl,
+  onUnauthorized,
+} from "@/lib/api";
 
-const AUTH_PAGES = ["/login", "/register"];
 // One page of pending approvals; more than this shows as "100+".
 const PENDING_LIMIT = 100;
 
@@ -30,7 +35,7 @@ function NavLink({
       aria-current={active ? "page" : undefined}
       className={`relative inline-flex min-h-10 items-center px-2 text-[0.9375rem] transition-colors duration-150 sm:px-3 ${
         active
-          ? "font-medium text-ink after:absolute after:inset-x-2 after:bottom-0.5 after:h-px after:bg-ink sm:after:inset-x-3"
+          ? "font-medium text-ink after:absolute after:inset-x-2 after:bottom-0.5 after:h-px after:bg-accent sm:after:inset-x-3"
           : "text-muted hover:text-ink"
       }`}
     >
@@ -42,12 +47,12 @@ function NavLink({
 export default function NavBar() {
   const pathname = usePathname();
   const router = useRouter();
-  const onAuthPage = AUTH_PAGES.includes(pathname);
+  const onPublicPage = isPublicPage(pathname);
   const [pending, setPending] = useState<Pending | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
 
-  // Any 401 outside the auth pages (an expired or revoked session) goes to the login page.
+  // Any 401 outside the public pages (an expired or revoked session) goes to the login page.
   // The login page returns here afterwards.
   useEffect(
     () =>
@@ -59,7 +64,7 @@ export default function NavBar() {
 
   // Re-read on every navigation, so the count follows a login or a decision.
   useEffect(() => {
-    if (onAuthPage) return;
+    if (onPublicPage) return;
     const controller = new AbortController();
     const { signal } = controller;
 
@@ -78,9 +83,9 @@ export default function NavBar() {
       controller.abort();
       window.removeEventListener(APPROVALS_CHANGED, loadPending);
     };
-  }, [pathname, onAuthPage]);
+  }, [pathname, onPublicPage]);
 
-  if (onAuthPage) return null;
+  if (onPublicPage) return null;
 
   async function logout() {
     setLoggingOut(true);
@@ -122,14 +127,16 @@ export default function NavBar() {
           )}
         </NavLink>
         <div className="ml-auto flex min-w-0 items-center gap-1">
-          <ThemeToggle />
+          <NavLink href="/account" active={pathname.startsWith("/account")}>
+            Account
+          </NavLink>
           <button
             type="button"
             onClick={logout}
             disabled={loggingOut}
             className="btn btn-quiet -mr-3"
           >
-            {loggingOut ? "Logging out…" : "Log out"}
+            {loggingOut ? "Signing out…" : "Sign out"}
           </button>
         </div>
         {logoutError && (
