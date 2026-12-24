@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Empty, ErrorNotice, Loading } from "@/components/Notice";
+import RelativeTime from "@/components/RelativeTime";
 import StatusBadge from "@/components/StatusBadge";
-import TaskForm from "@/components/TaskForm";
+import TaskForm, { PROMPT_FIELD_ID } from "@/components/TaskForm";
 import { api, errorMessage } from "@/lib/api";
-import { excerpt, formatDateTime } from "@/lib/format";
+import { excerpt } from "@/lib/format";
 import { ACTIVE_TASK_STATUSES, type TaskOut } from "@/lib/types";
 
 // While any listed task is unfinished, statuses are refreshed this often.
@@ -85,12 +86,12 @@ export default function TasksPage() {
   }, [cursor]);
 
   return (
-    <div className="mx-auto max-w-5xl space-y-8 px-4 py-8">
-      <h1 className="text-2xl font-semibold text-slate-900">Tasks</h1>
+    <div className="page">
+      <h1 className="title mb-8">New task</h1>
       <TaskForm onCreated={(task) => router.push(`/tasks/${task.id}`)} />
 
-      <section aria-labelledby="task-list-title" className="space-y-3">
-        <h2 id="task-list-title" className="text-lg font-semibold text-slate-900">
+      <section aria-labelledby="task-list-title" className="mt-20">
+        <h2 id="task-list-title" className="section-label mb-3">
           Your tasks
         </h2>
         {tasks === null && !error && <Loading>Loading your tasks…</Loading>}
@@ -98,38 +99,52 @@ export default function TasksPage() {
           <ErrorNotice error={error} onRetry={() => setAttempt((n) => n + 1)} />
         )}
         {tasks !== null && tasks.length === 0 && (
-          <Empty title="No tasks yet">Submit your first task with the form above.</Empty>
+          <Empty title="No tasks yet">
+            <p>Describe one above and the agents will draft it for your approval.</p>
+            <button
+              type="button"
+              onClick={() => document.getElementById(PROMPT_FIELD_ID)?.focus()}
+              className="btn btn-secondary mt-6 text-ink"
+            >
+              Write your first task
+            </button>
+          </Empty>
         )}
         {tasks !== null && tasks.length > 0 && (
           <>
-            <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
+            <ul className="border-y border-line [&>li+li]:border-t [&>li+li]:border-line">
               {tasks.map((task) => (
                 <li key={task.id}>
                   <Link
                     href={`/tasks/${task.id}`}
-                    className="flex flex-col gap-1 px-4 py-3 hover:bg-slate-50 sm:flex-row sm:items-center sm:gap-4"
+                    className="group flex flex-col gap-1.5 py-3.5 sm:flex-row sm:items-center sm:gap-6"
                   >
-                    <StatusBadge status={task.status} />
-                    <span className="min-w-0 flex-1 text-slate-900">{excerpt(task.prompt)}</span>
-                    <time dateTime={task.created_at} className="shrink-0 text-sm text-slate-600">
-                      {formatDateTime(task.created_at)}
-                    </time>
+                    <span className="min-w-0 truncate underline-offset-4 group-hover:underline sm:flex-1">
+                      {excerpt(task.prompt, 200)}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-4">
+                      <StatusBadge status={task.status} />
+                      <RelativeTime
+                        iso={task.created_at}
+                        className="text-sm text-muted sm:w-24 sm:text-right"
+                      />
+                    </span>
                   </Link>
                 </li>
               ))}
             </ul>
             {cursor && (
-              <div className="flex items-center gap-4">
+              <div className="mt-4 flex items-center gap-4">
                 <button
                   type="button"
                   onClick={loadMore}
                   disabled={loadingMore}
-                  className="rounded border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+                  className="btn btn-secondary"
                 >
                   {loadingMore ? "Loading…" : "Load more"}
                 </button>
                 {moreError && (
-                  <p role="alert" className="text-sm text-red-700">
+                  <p role="alert" className="text-sm text-bad">
                     {moreError}
                   </p>
                 )}
