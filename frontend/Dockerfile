@@ -32,10 +32,12 @@ ENV NODE_ENV=production \
     PORT=3000
 
 # server.js serves public/ and .next/static only when they are copied next to it.
-# The server writes its cache under .next, so the app user owns that directory.
-COPY --from=build --chown=node:node /app/.next/standalone ./
-COPY --from=build --chown=node:node /app/.next/static ./.next/static
+# The tree stays root-owned, so the server cannot rewrite its own code; it may write
+# only to its cache directory.
+COPY --from=build /app/.next/standalone ./
+COPY --from=build /app/.next/static ./.next/static
 COPY --from=build /app/public ./public
+RUN mkdir -p .next/cache && chown node:node .next/cache
 
 USER node
 EXPOSE 3000

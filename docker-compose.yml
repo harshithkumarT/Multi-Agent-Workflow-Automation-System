@@ -1,12 +1,11 @@
-# The whole stack: `docker compose up --build -d`, then open http://localhost:3000.
-# Host ports 5433/6380 avoid clashing with other projects on 5432/6379. Everything
-# is bound to loopback only; the database credentials below are for this local
-# stack and must not be reused anywhere else.
+# The whole stack: `docker compose up --build -d`, then open http://localhost:8080.
+# The `edge` proxy is the only entry point; the other services publish nothing
+# except the infrastructure ports below. Host ports 5433/6380 avoid clashing with
+# other projects on 5432/6379. Everything is bound to loopback only; the database
+# credentials below are for this local stack and must not be reused anywhere else.
 #
-# Secrets (GROQ_API_KEY, GEMINI_API_KEY, TAVILY_API_KEY, JWT_SECRET) are read from
-# backend/.env (see backend/.env.example) and are never written here. The service
-# addresses below override that file's localhost values, which are for running on
-# the host.
+# Secrets (GROQ_API_KEY, GEMINI_API_KEY, TAVILY_API_KEY, JWT_SECRET, SMTP_PASSWORD)
+# are read from backend/.env (see backend/.env.example) and are never written here.
 name: agentflow
 
 x-backend: &backend
@@ -14,17 +13,21 @@ x-backend: &backend
     context: ./backend
   image: agentflow-backend
   env_file:
+    # Container defaults (Mailpit for SMTP), then backend/.env, whose values win.
+    - path: ./docker/backend.env
     - path: ./backend/.env
       required: false
   environment: &backend-environment
     # production refuses to start with a missing or weak JWT_SECRET and marks the
-    # session cookie Secure (browsers accept that on http://localhost only).
-    APP_ENV: ${APP_ENV:-production}
+    # session cookie Secure (browsers accept that on http://localhost only). Set from
+    # AGENTFLOW_APP_ENV, not APP_ENV, so an APP_ENV exported in the shell for host
+    # development cannot downgrade the stack by accident.
+    APP_ENV: ${AGENTFLOW_APP_ENV:-production}
+    # Service addresses inside the Compose network; they replace backend/.env's
+    # localhost values, which are for running on the host.
     DATABASE_URL: postgresql+psycopg://agentflow:agentflow@postgres:5432/agentflow
     REDIS_URL: redis://redis:6379/0
-    FRONTEND_ORIGIN: http://localhost:3000
-    SMTP_HOST: mailpit
-    SMTP_PORT: "1025"
+    FRONTEND_ORIGIN: http://localhost:8080
   restart: unless-stopped
 
 services:
@@ -96,19 +99,30 @@ services:
       mailpit:
         condition: service_started
 
+  # Runs the migrations once per `up`, then exits. The api, worker and beat start
+  # only after it succeeds, so no process ever sees an old schema and replicas never
+  # race to migrate.
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     <<: *backend
-    # Migrates, then serves (the image's default command).
+    # uvicorn (the image's default command). Not published: reach it through the edge
+    # at http://localhost:8080/api, or with `docker compose exec api ...`.
     environment:
       <<: *backend-environment
-      # Browsers reach the API only through the frontend's /api rewrite, but Next.js
-      # neither adds nor appends X-Forwarded-For when it proxies (it passes on what
-      # the client sent), so the header is not trustworthy here: rate limits count
-      # the frontend's address. Set 1 only behind a proxy that appends the header
-      # and is the only way in (README.md, "Rate limits behind proxies").
-      TRUSTED_PROXY_COUNT: "0"
-    ports:
-      - "127.0.0.1:8000:8000"
+      # The edge overwrites X-Forwarded-For with the address that connected to it,
+      # so exactly one trusted proxy sits in front and rate limits count real
+      # clients. Nothing else may reach the API: a caller that bypassed the edge could
+      # choose its own rate-limit address.
+      TRUSTED_PROXY_COUNT: "1"
+    expose:
+      - "8000"
     healthcheck:
       test:
         - CMD
@@ -118,28 +132,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
-      start_period: 30s
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      mailpit:
-        condition: service_started
-
-  worker:
-    <<: *backend
-    # Prefork pool, four processes. Acks-late and prefetch 1 come from app.worker.
-    command: ["celery", "-A", "app.worker", "worker", "--loglevel=INFO", "--concurrency=4"]
-    # A job may run for task_time_limit (900 s); give in-flight jobs time to finish
-    # (unfinished ones are redelivered anyway, since they are acked late).
-    stop_grace_period: 60s
-    healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker inspect ping --destination celery@$$HOSTNAME --timeout 10"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
-      start_period: 30s
+      start_period: 20s
     depends_on: &after-migrations
       postgres:
         condition: service_healthy
@@ -147,28 +140,55 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
-      # The api container runs the migrations.
-      api:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *backend
+    # Prefork pool, four processes. Acks-late, prefetch 1, the visibility timeout and
+    # the soft shutdown come from app.worker.
+    command: ["celery", "-A", "app.worker", "worker", "--loglevel=INFO", "--concurrency=4"]
+    # On stop, Celery gives running jobs worker_soft_shutdown_timeout (50 s) and then
+    # requeues the unfinished ones; this grace period must be longer than that, or
+    # Docker kills the worker first and those jobs wait for the visibility timeout
+    # (20 min) instead.
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker inspect ping --destination celery@$$HOSTNAME --timeout 10"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 30s
+    depends_on: *after-migrations
 
   beat:
     <<: *backend
-    # Schedules reconcile_stuck_tasks every 60 s. Exactly one beat per deployment,
-    # or every sweep is scheduled twice. The schedule file is scratch state.
+    # Schedules reconcile_stuck_tasks every 60 s. Run exactly one beat: a second one
+    # (`--scale beat=2`) schedules every sweep twice. The sweep's Redis claim makes
+    # the duplicate harmless, but it is wasted work. The schedule file is scratch state.
     command: ["celery", "-A", "app.worker", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
     deploy:
       replicas: 1
+    healthcheck:
+      # Beat rewrites its schedule file at least every few minutes while it ticks.
+      test: ["CMD-SHELL", "find /tmp -maxdepth 1 -name 'celerybeat-schedule*' -mmin -6 | grep -q ."]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on: *after-migrations
 
   frontend:
     build:
       context: ./frontend
       args:
-        # Baked into the /api rewrite by `next build`.
+        # Baked into the /api rewrite by `next build`. Behind the edge, /api never
+        # reaches Next.js; the rewrite serves direct use of the frontend.
         API_URL: http://api:8000
     image: agentflow-frontend
-    ports:
-      - "127.0.0.1:3000:3000"
+    # Not published: reach it through the edge at http://localhost:8080.
+    expose:
+      - "3000"
     restart: unless-stopped
     healthcheck:
       test:
@@ -186,6 +206,25 @@ services:
       redis:
         condition: service_healthy
       api:
+        condition: service_healthy
+
+  # The single entry point: http://localhost:8080 (docker/edge/nginx.conf).
+  edge:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./docker/edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      api:
+        condition: service_healthy
+      frontend:
         condition: service_healthy
 
 volumes:

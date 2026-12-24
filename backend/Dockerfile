@@ -44,5 +44,6 @@ ENV PATH=/app/.venv/bin:$PATH \
 USER app
 EXPOSE 8000
 
-# The API by default; the worker and beat override the command.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+# The API by default. Migrations run separately, once, before it starts (the
+# `migrate` service in docker-compose.yml); the worker and beat override the command.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

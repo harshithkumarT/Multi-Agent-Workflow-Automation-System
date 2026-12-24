@@ -1,13 +1,15 @@
-# Keep secrets, host-specific files and test output out of images and the build context.
-.env
-.env.*
-.venv/
-.git/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.coverage
-htmlcov/
+# Keep secrets, host-specific files and test output out of images and the build
+# context. The **/ patterns match at any depth, not only the context root.
+**/.env
+**/.env.*
+!**/.env.example
+**/.venv
+**/.git
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.coverage
+**/htmlcov
 evals/results/
 Dockerfile*
