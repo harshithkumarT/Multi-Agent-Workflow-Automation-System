@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useRef, useState } from "react";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, formErrors } from "@/lib/api";
 import type { TaskOut } from "@/lib/types";
 
 const MAX_PROMPT = 4000;
@@ -43,11 +43,9 @@ export default function TaskForm({ onCreated }: { onCreated(task: TaskOut): void
       setRecipient("");
       onCreated(task);
     } catch (error) {
-      if (error instanceof ApiError && error.fields && Object.keys(error.fields).length > 0) {
-        setFields(error.fields);
-      } else {
-        setFormError(errorMessage(error));
-      }
+      const split = formErrors(error, ["prompt", "recipient_email"]);
+      setFields(split.fields);
+      setFormError(split.formError);
     } finally {
       setPending(false);
     }

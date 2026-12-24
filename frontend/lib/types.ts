@@ -99,6 +99,10 @@ export interface TaskDetail extends TaskOut {
   total_input_tokens: number;
   total_output_tokens: number;
   cost_usd: string;
+  /** Change requests already made, and how many the workflow accepts before a further
+   * request ends the task without sending. */
+  change_request_count: number;
+  max_change_requests: number;
   pending_approval: ApprovalOut | null;
 }
 

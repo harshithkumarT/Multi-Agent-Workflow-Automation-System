@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { api, APPROVALS_CHANGED, errorMessage, onUnauthorized } from "@/lib/api";
+import { api, APPROVALS_CHANGED, errorMessage, loginUrl, onUnauthorized } from "@/lib/api";
 import type { User } from "@/lib/types";
 
 const AUTH_PAGES = ["/login", "/register"];
@@ -47,7 +47,14 @@ export default function NavBar() {
   const [logoutError, setLogoutError] = useState<string | null>(null);
 
   // Any 401 outside the auth pages (an expired or revoked session) goes to the login page.
-  useEffect(() => onUnauthorized(() => router.replace("/login")), [router]);
+  // The login page returns here afterwards.
+  useEffect(
+    () =>
+      onUnauthorized(() =>
+        router.replace(loginUrl(window.location.pathname + window.location.search)),
+      ),
+    [router],
+  );
 
   // Re-read on every navigation, so the count and the user follow a login or a decision.
   useEffect(() => {

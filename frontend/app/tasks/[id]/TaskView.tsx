@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import AgentGraph from "@/components/AgentGraph";
 import ApprovalPanel, { type DecidedInfo } from "@/components/ApprovalPanel";
 import Markdown from "@/components/Markdown";
@@ -26,18 +26,48 @@ const REFRESH_ON = new Set([
   "task.cancelled",
 ]);
 
-const DECIDED_TEXT: Record<string, string> = {
-  approved: "Approved. The email is being sent.",
-  changes_requested: "Change request sent. The agents are revising the draft.",
-  rejected: "Rejected. The email will not be sent.",
-};
+const APPROVAL_EVENTS = new Set(["approval.requested", "approval.decided", "approval.reopened"]);
 
-function lastRefreshId(events: TaskEvent[]): number {
+// Event-triggered refetches wait this long, so a burst of events costs one request.
+const REFRESH_DEBOUNCE_MS = 250;
+// While events are not arriving live, the task is re-read this often.
+const POLL_MS = 10_000;
+
+function decidedText(info?: DecidedInfo): string | null {
+  if (info?.alreadyDecided) return "This was already decided. The page shows the current state.";
+  switch (info?.decision) {
+    case "approved":
+      return "Approved. The email is being sent.";
+    case "rejected":
+      return "Rejected. The email will not be sent.";
+    case "changes_requested":
+      return info.withinLimit === false
+        ? "Change request recorded. It was past the limit, so the task ends without sending."
+        : "Change request sent. The agents are revising the draft.";
+    default:
+      return null;
+  }
+}
+
+function lastIdOf(events: TaskEvent[], types: Set<string>): number {
   for (let i = events.length - 1; i >= 0; i -= 1) {
-    if (REFRESH_ON.has(events[i].type)) return events[i].id;
+    if (types.has(events[i].type)) return events[i].id;
   }
   return 0;
 }
+
+/** Links only for web URLs; anything else (javascript:, data:) is shown as text. */
+function isWebUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+const asText = (value: unknown): string | null =>
+  typeof value === "string" && value !== "" ? value : null;
 
 function Section({
   title,
@@ -55,37 +85,67 @@ function Section({
 }
 
 export default function TaskView({ id }: { id: string }) {
-  const { events, connected } = useTaskEvents(id);
   const [task, setTask] = useState<TaskDetail | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
+  const notFound = loadError instanceof ApiError && loadError.status === 404;
+  const { events, connection, retry } = useTaskEvents(id, { enabled: !notFound });
   const [reload, setReload] = useState(0);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [pollTick, setPollTick] = useState(0);
+  // A notice belongs to the status it was written for and hides once that changes.
+  const [notice, setNotice] = useState<{ text: string; status: string } | null>(null);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const loadedOnce = useRef(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
   // Re-read the task whenever an event says it changed, or after an action here.
-  const refreshKey = lastRefreshId(events);
+  const refreshKey = lastIdOf(events, REFRESH_ON);
   useEffect(() => {
+    if (notFound) return;
     const controller = new AbortController();
-    api.getTask(id, { signal: controller.signal }).then(
-      (detail) => {
-        setTask(detail);
-        setLoadError(null);
-      },
-      (err) => {
-        if (!controller.signal.aborted) setLoadError(err);
-      },
-    );
-    return () => controller.abort();
-  }, [id, refreshKey, reload]);
+    const load = () =>
+      api.getTask(id, { signal: controller.signal }).then(
+        (detail) => {
+          loadedOnce.current = true;
+          setTask(detail);
+          setLoadError(null);
+        },
+        (err) => {
+          if (!controller.signal.aborted) setLoadError(err);
+        },
+      );
+    const timer = setTimeout(load, loadedOnce.current ? REFRESH_DEBOUNCE_MS : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [id, refreshKey, reload, pollTick, notFound]);
+
+  // Without live events the status would go stale: poll until the stream is back.
+  const status = task?.status;
+  const unfinished = status !== undefined && ACTIVE_TASK_STATUSES.includes(status);
+  const polling = unfinished && connection !== "live" && !notFound;
+  useEffect(() => {
+    if (!polling) return;
+    const timer = setInterval(() => setPollTick((n) => n + 1), POLL_MS);
+    return () => clearInterval(timer);
+  }, [polling]);
+
+  // The nav bar's pending count follows approvals made or reopened anywhere.
+  const approvalKey = lastIdOf(events, APPROVAL_EVENTS);
+  useEffect(() => {
+    if (approvalKey > 0) notifyApprovalsChanged();
+  }, [approvalKey]);
+
+  const shownNotice = notice && notice.status === status ? notice.text : null;
+  useEffect(() => {
+    if (notice) noticeRef.current?.focus();
+  }, [notice]);
 
   function onDecided(info?: DecidedInfo) {
-    setNotice(
-      info?.alreadyDecided
-        ? "This was already decided. The page shows the current state."
-        : (DECIDED_TEXT[info?.decision ?? ""] ?? null),
-    );
+    const text = decidedText(info);
+    setNotice(text && status ? { text, status } : null);
     setReload((n) => n + 1);
   }
 
@@ -94,7 +154,7 @@ export default function TaskView({ id }: { id: string }) {
     setCancelError(null);
     try {
       await api.cancelTask(id);
-      setNotice("Task cancelled.");
+      setNotice({ text: "Task cancelled.", status: "cancelled" });
       notifyApprovalsChanged();
     } catch (err) {
       setCancelError(
@@ -111,7 +171,6 @@ export default function TaskView({ id }: { id: string }) {
 
   if (task === null) {
     if (loadError === null) return <Loading>Loading task…</Loading>;
-    const notFound = loadError instanceof ApiError && loadError.status === 404;
     return (
       <div className="mx-auto max-w-5xl px-4 py-8">
         {notFound ? (
@@ -129,8 +188,11 @@ export default function TaskView({ id }: { id: string }) {
   }
 
   const active = ACTIVE_TASK_STATUSES.includes(task.status);
-  const report = task.result?.report;
-  const sources = task.result?.sources ?? [];
+  const report = asText(task.result?.report);
+  const emailSubject = asText(task.result?.email_subject);
+  const sources = Array.isArray(task.result?.sources)
+    ? task.result.sources.filter((source): source is string => typeof source === "string")
+    : [];
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 px-4 py-8">
@@ -143,14 +205,23 @@ export default function TaskView({ id }: { id: string }) {
       <header className="space-y-3">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-semibold text-slate-900">Task</h1>
-          <div role="status" aria-live="polite" className="flex items-center gap-3">
+          <div role="status" aria-live="polite">
             <StatusBadge status={task.status} />
-            {active && (
-              <span className="text-sm text-slate-600">
-                {connected ? "Live updates on" : "Reconnecting to live updates…"}
-              </span>
-            )}
           </div>
+          {active && (
+            <span className="flex items-center gap-2 text-sm text-slate-600">
+              {connection === "live"
+                ? "Live updates on"
+                : connection === "reconnecting"
+                  ? "Live updates paused, reconnecting. The status still refreshes every 10 seconds."
+                  : "Live updates stopped. The status still refreshes every 10 seconds."}
+              {connection !== "live" && (
+                <button type="button" onClick={retry} className="font-medium text-blue-700 underline">
+                  Retry now
+                </button>
+              )}
+            </span>
+          )}
           {active && (
             <div className="ml-auto flex items-center gap-2">
               {confirmCancel ? (
@@ -203,9 +274,14 @@ export default function TaskView({ id }: { id: string }) {
             {cancelError}
           </p>
         )}
-        {notice && (
-          <p role="status" className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
-            {notice}
+        {shownNotice && (
+          <p
+            ref={noticeRef}
+            tabIndex={-1}
+            role="status"
+            className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900"
+          >
+            {shownNotice}
           </p>
         )}
         {loadError !== null && (
@@ -227,6 +303,8 @@ export default function TaskView({ id }: { id: string }) {
           key={task.pending_approval.id}
           approval={task.pending_approval}
           recipientEmail={task.recipient_email}
+          changeRequestCount={task.change_request_count}
+          maxChangeRequests={task.max_change_requests}
           onDecided={onDecided}
         />
       )}
@@ -237,9 +315,9 @@ export default function TaskView({ id }: { id: string }) {
 
       {report && (
         <Section title="Report">
-          {task.result?.email_subject && (
+          {emailSubject && (
             <p className="mb-3 text-sm text-slate-700">
-              <span className="font-medium">Email subject:</span> {task.result.email_subject}
+              <span className="font-medium">Email subject:</span> {emailSubject}
             </p>
           )}
           <Markdown>{report}</Markdown>
@@ -249,9 +327,13 @@ export default function TaskView({ id }: { id: string }) {
               <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
                 {sources.map((source) => (
                   <li key={source} className="break-all">
-                    <a href={source} target="_blank" rel="noopener noreferrer nofollow" className="text-blue-700 underline">
-                      {source}
-                    </a>
+                    {isWebUrl(source) ? (
+                      <a href={source} target="_blank" rel="noopener noreferrer nofollow" className="text-blue-700 underline">
+                        {source}
+                      </a>
+                    ) : (
+                      source
+                    )}
                   </li>
                 ))}
               </ul>

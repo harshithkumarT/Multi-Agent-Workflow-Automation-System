@@ -202,3 +202,44 @@ export const APPROVALS_CHANGED = "agentflow:approvals-changed";
 export function notifyApprovalsChanged(): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(APPROVALS_CHANGED));
 }
+
+/**
+ * Splits an error into the field messages a form renders and a form-level message.
+ * Any message for a field the form does not show (or with no field) goes form-level.
+ */
+export function formErrors(
+  error: unknown,
+  knownFields: readonly string[],
+): { fields: Record<string, string>; formError: string | null } {
+  if (!(error instanceof ApiError)) return { fields: {}, formError: errorMessage(error) };
+  const fields: Record<string, string> = {};
+  const other: string[] = [];
+  for (const [name, message] of Object.entries(error.fields ?? {})) {
+    if (knownFields.includes(name)) fields[name] = message;
+    else other.push(message);
+  }
+  const rendered = Object.keys(fields).length > 0;
+  const formError = other[0] ?? (rendered ? null : error.message);
+  return { fields, formError };
+}
+
+const DEFAULT_AFTER_LOGIN = "/tasks";
+
+/**
+ * Where to go after logging in: `next` if it is a same-origin path ("/tasks/1"),
+ * otherwise the task list. Rejects "//host", and any backslash or control character
+ * (browsers read "/\host" and "/<tab>/host" as other origins), and the auth pages.
+ */
+export function safeNextPath(next: string | null | undefined): string {
+  if (!next || !next.startsWith("/") || next.startsWith("//") || /[\u0000-\u001f\u007f\\]/.test(next)) {
+    return DEFAULT_AFTER_LOGIN;
+  }
+  const path = next.split(/[?#]/)[0];
+  return AUTH_PAGES.includes(path) ? DEFAULT_AFTER_LOGIN : next;
+}
+
+/** The login page URL that returns to `path` afterwards. */
+export function loginUrl(path: string): string {
+  const next = safeNextPath(path);
+  return next === DEFAULT_AFTER_LOGIN ? "/login" : `/login?next=${encodeURIComponent(next)}`;
+}

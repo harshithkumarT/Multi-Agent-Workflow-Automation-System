@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useState } from "react";
-import { api, ApiError, errorMessage, notifyApprovalsChanged } from "@/lib/api";
+import { api, ApiError, formErrors, notifyApprovalsChanged } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 import type { ApprovalOut, Decision } from "@/lib/types";
 import Markdown from "./Markdown";
@@ -12,6 +12,8 @@ type Step = "choose" | "changes" | "confirm-reject";
 
 export interface DecidedInfo {
   decision?: Decision;
+  /** For changes_requested: false if the request was past the limit and ends the task. */
+  withinLimit?: boolean;
   /** Someone (or something) decided first: the panel's approval is no longer pending. */
   alreadyDecided?: boolean;
 }
@@ -19,11 +21,16 @@ export interface DecidedInfo {
 export default function ApprovalPanel({
   approval,
   recipientEmail,
+  changeRequestCount,
+  maxChangeRequests,
   onDecided,
 }: {
   approval: ApprovalOut;
   /** From the task: the only address the email can go to. */
   recipientEmail: string;
+  /** Change requests already made on this task, and how many the workflow accepts. */
+  changeRequestCount: number;
+  maxChangeRequests: number;
   onDecided(info?: DecidedInfo): void;
 }) {
   const id = useId();
@@ -34,14 +41,20 @@ export default function ApprovalPanel({
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [closed, setClosed] = useState(false);
 
-  const { email_subject: subject, email_body: body, report } = approval.payload;
+  // Model-written: render only what is really text.
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  const subject = text(approval.payload.email_subject);
+  const body = text(approval.payload.email_body);
+  const report = text(approval.payload.report);
   const busy = inFlight !== null || closed;
+  const remaining = maxChangeRequests - changeRequestCount;
+  const canRequestChanges = remaining > 0;
 
   async function decide(decision: Decision) {
     setError(null);
     setFeedbackError(null);
-    const text = feedback.trim();
-    if (decision === "changes_requested" && !text) {
+    const feedbackText = feedback.trim();
+    if (decision === "changes_requested" && !feedbackText) {
       setFeedbackError("Describe the changes you want.");
       return;
     }
@@ -49,21 +62,21 @@ export default function ApprovalPanel({
     try {
       await api.decideApproval(approval.id, {
         decision,
-        feedback: decision === "changes_requested" ? text : null,
+        feedback: decision === "changes_requested" ? feedbackText : null,
       });
       setClosed(true);
       notifyApprovalsChanged();
-      onDecided({ decision });
+      onDecided({ decision, withinLimit: canRequestChanges });
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setError("This was already decided");
         setClosed(true);
         notifyApprovalsChanged();
         onDecided({ alreadyDecided: true });
-      } else if (err instanceof ApiError && err.fields?.feedback) {
-        setFeedbackError(err.fields.feedback);
       } else {
-        setError(errorMessage(err));
+        const split = formErrors(err, step === "changes" ? ["feedback"] : []);
+        setFeedbackError(split.fields.feedback ?? null);
+        setError(split.formError);
       }
     } finally {
       setInFlight(null);
@@ -148,6 +161,19 @@ export default function ApprovalPanel({
         </p>
       )}
 
+      {step !== "confirm-reject" && (
+        <p
+          id={`${id}-changes-limit`}
+          className={`mt-4 text-sm ${remaining <= 1 ? "rounded border border-amber-300 bg-amber-50 px-3 py-2 text-amber-950" : "text-slate-600"}`}
+        >
+          {!canRequestChanges
+            ? `You have used all ${maxChangeRequests} change requests. Another request would end the task without sending, so this draft can only be approved or rejected.`
+            : remaining === 1
+              ? `This is your last change request (${maxChangeRequests} of ${maxChangeRequests}). After it, a revised draft can only be approved or rejected.`
+              : `Change requests used: ${changeRequestCount} of ${maxChangeRequests}.`}
+        </p>
+      )}
+
       <div className="mt-4 flex flex-wrap gap-3">
         {step === "choose" && (
           <>
@@ -162,7 +188,8 @@ export default function ApprovalPanel({
             <button
               type="button"
               onClick={() => setStep("changes")}
-              disabled={busy}
+              disabled={busy || !canRequestChanges}
+              aria-describedby={`${id}-changes-limit`}
               className="rounded border border-slate-400 px-4 py-2 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
             >
               Request changes

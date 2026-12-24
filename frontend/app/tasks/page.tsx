@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Empty, ErrorNotice, Loading } from "@/components/Notice";
 import StatusBadge from "@/components/StatusBadge";
 import TaskForm from "@/components/TaskForm";
@@ -12,6 +12,8 @@ import { ACTIVE_TASK_STATUSES, type TaskOut } from "@/lib/types";
 
 // While any listed task is unfinished, statuses are refreshed this often.
 const REFRESH_MS = 10_000;
+const PAGE_SIZE = 20;
+const MAX_PAGE_SIZE = 100;
 
 /** Fresh first-page rows replace their old copies; older pages keep their place. */
 function merge(fresh: TaskOut[], current: TaskOut[]): TaskOut[] {
@@ -28,13 +30,24 @@ export default function TasksPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // How many rows are loaded, so a refresh re-reads all of them, not just page one.
+  const loaded = useRef(0);
+  useEffect(() => {
+    loaded.current = tasks?.length ?? 0;
+  }, [tasks]);
 
   useEffect(() => {
     const controller = new AbortController();
-    api.listTasks({}, { signal: controller.signal }).then(
+    const wanted = loaded.current;
+    const limit = Math.min(MAX_PAGE_SIZE, Math.max(PAGE_SIZE, wanted));
+    api.listTasks({ limit }, { signal: controller.signal }).then(
       (page) => {
         setTasks((current) => (current ? merge(page.items, current) : page.items));
-        setCursor((current) => (current === undefined ? page.next_cursor : current));
+        // This page covers every loaded row, so its cursor continues after them all.
+        // Beyond MAX_PAGE_SIZE rows the older rows keep their last state and cursor.
+        setCursor((current) =>
+          current === undefined || wanted <= MAX_PAGE_SIZE ? page.next_cursor : current,
+        );
         setError(null);
       },
       (err) => {

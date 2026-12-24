@@ -7,6 +7,11 @@ import { api, errorMessage } from "@/lib/api";
 import { excerpt, formatDateTime } from "@/lib/format";
 import type { ApprovalItem } from "@/lib/types";
 
+// Model-written: shown only if it is really text.
+function subjectOf(item: ApprovalItem): string {
+  return typeof item.payload.email_subject === "string" ? item.payload.email_subject : "";
+}
+
 export default function ApprovalsPage() {
   const [items, setItems] = useState<ApprovalItem[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -81,7 +86,7 @@ export default function ApprovalsPage() {
               <li key={item.id} className="flex flex-col gap-2 px-4 py-4 sm:flex-row sm:items-start sm:gap-6">
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="font-medium text-slate-900">
-                    {item.payload.email_subject || "(no subject)"}
+                    {subjectOf(item) || "(no subject)"}
                   </p>
                   <p className="text-sm text-slate-700">
                     <span className="text-slate-600">To:</span> {item.recipient_email}
@@ -97,7 +102,7 @@ export default function ApprovalsPage() {
                   href={`/tasks/${item.task_id}`}
                   className="shrink-0 self-start rounded bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800"
                 >
-                  Review<span className="sr-only"> the draft “{item.payload.email_subject || "untitled"}”</span>
+                  Review<span className="sr-only"> the draft “{subjectOf(item) || "untitled"}”</span>
                 </Link>
               </li>
             ))}

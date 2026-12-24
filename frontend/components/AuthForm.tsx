@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useId, useState } from "react";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, formErrors, safeNextPath } from "@/lib/api";
 
 type Mode = "login" | "register";
 
@@ -52,15 +52,17 @@ export default function AuthForm({ mode }: { mode: Mode }) {
         setRegisteredAs(email);
       }
       await api.login(email, password);
-      router.replace("/tasks");
+      // Read at submit time rather than with useSearchParams, which would need a
+      // Suspense boundary; the value is validated as a same-origin path.
+      router.replace(safeNextPath(new URLSearchParams(window.location.search).get("next")));
       // Leave the button disabled while the next page loads.
     } catch (error) {
-      if (error instanceof ApiError && error.fields && Object.keys(error.fields).length > 0) {
-        setFields(error.fields);
-      } else if (mode === "register" && error instanceof ApiError && error.status === 409) {
+      if (mode === "register" && error instanceof ApiError && error.status === 409) {
         setFields({ email: "An account with this email already exists. Log in instead." });
       } else {
-        setFormError(errorMessage(error));
+        const split = formErrors(error, ["email", "password"]);
+        setFields(split.fields);
+        setFormError(split.formError);
       }
       setPending(false);
     }
