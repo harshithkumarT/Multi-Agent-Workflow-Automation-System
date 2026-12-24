@@ -353,7 +353,9 @@ async def test_stream_replays_after_last_event_id(live_server, owner, db):
     ):
         assert r.status_code == 200
         assert r.headers["content-type"].startswith("text/event-stream")
-        assert r.headers["cache-control"] == "no-cache"
+        directives = {d.strip() for d in r.headers["cache-control"].split(",")}
+        # no-transform stops a proxy (Next's rewrite) from gzipping, and so buffering, it.
+        assert {"no-cache", "no-transform"} <= directives
         assert r.headers["x-accel-buffering"] == "no"
         stream = messages(r)
         received = [await next_event(stream), await next_event(stream)]

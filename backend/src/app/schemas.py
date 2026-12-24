@@ -105,6 +105,10 @@ class TaskDetail(TaskOut):
     total_input_tokens: int
     total_output_tokens: int
     cost_usd: Decimal
+    # Change requests already made, and how many the workflow accepts; one more past
+    # the limit ends the task without sending.
+    change_request_count: int
+    max_change_requests: int
     pending_approval: ApprovalOut | None
 
 

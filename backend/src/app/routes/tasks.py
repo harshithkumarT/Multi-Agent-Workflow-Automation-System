@@ -24,6 +24,7 @@ from app.pagination import (
 from app.ratelimit import limit
 from app.redis_client import redis_or_503
 from app.schemas import ApprovalOut, TaskCreate, TaskDetail, TaskOut, TaskPage
+from app.workflow.nodes import MAX_CHANGE_REQUESTS
 
 CREATE_MAX_PER_WINDOW = 10
 CREATE_WINDOW_SECONDS = 60
@@ -184,6 +185,13 @@ async def get_task(task: OwnedTask, db: DbSession) -> TaskDetail:
             Approval.task_id == task.id, Approval.status == ApprovalStatus.PENDING
         )
     )
+    # Each changes_requested approval is one change request the graph has taken (or is
+    # about to take) in its change_request_count; a reopened decision is pending again.
+    change_requests = await db.scalar(
+        select(func.count())
+        .select_from(Approval)
+        .where(Approval.task_id == task.id, Approval.status == ApprovalStatus.CHANGES_REQUESTED)
+    )
     await db.commit()
     fields = {name: getattr(task, name) for name in TaskOut.model_fields}
     return TaskDetail(
@@ -194,6 +202,8 @@ async def get_task(task: OwnedTask, db: DbSession) -> TaskDetail:
         total_input_tokens=task.total_input_tokens,
         total_output_tokens=task.total_output_tokens,
         cost_usd=task.cost_usd,
+        change_request_count=change_requests or 0,
+        max_change_requests=MAX_CHANGE_REQUESTS,
         pending_approval=ApprovalOut.model_validate(approval) if approval else None,
     )
 

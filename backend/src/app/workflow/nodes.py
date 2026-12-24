@@ -52,7 +52,15 @@ URL = re.compile(r"https?://[^\s<>\"')\]]+")
 
 
 class ResearchFailed(Exception):
-    """No tool call in a research pass succeeded, so there is nothing to report from."""
+    """No tool call in a research pass succeeded, so there is nothing to report from.
+
+    `user_message` says what happened without the tool errors, which can hold
+    provider responses and are only logged.
+    """
+
+    def __init__(self, message: str, user_message: str = "The research step failed.") -> None:
+        super().__init__(message)
+        self.user_message = user_message
 
 
 class Plan(BaseModel):
@@ -194,9 +202,15 @@ def researcher(state: WorkflowState) -> dict:
 
     first_pass = state["revision_count"] == 0
     if executed and not succeeded:
-        raise ResearchFailed(f"research failed: every tool call failed ({'; '.join(failures)})")
+        raise ResearchFailed(
+            f"research failed: every tool call failed ({'; '.join(failures)})",
+            "The research step failed: every search attempt failed.",
+        )
     if first_pass and not executed:
-        raise ResearchFailed("research failed: no tool was called")
+        raise ResearchFailed(
+            "research failed: no tool was called",
+            "The research step failed: the researcher did not run any search.",
+        )
 
     # A revision pass may answer the feedback from what it already has.
     previous = "" if first_pass else state["findings"]

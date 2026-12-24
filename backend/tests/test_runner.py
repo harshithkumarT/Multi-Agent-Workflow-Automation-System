@@ -284,7 +284,8 @@ def test_malformed_model_output_fails_the_task_without_raising(db, task, llm, ou
     assert status == "failed"
     failed = fresh_task(db, task)
     assert failed.status == TaskStatus.FAILED
-    assert "output did not match Plan" in failed.error
+    assert failed.error == runner.USER_ERROR_MESSAGES["LLMOutputError"]
+    assert "output did not match Plan" not in failed.error
     assert event_types(db, task)[-1] == "task.failed"
 
 
@@ -321,7 +322,8 @@ def test_mail_error_on_the_final_attempt_fails_the_task(db, task, llm, outbox):
 
     failed = fresh_task(db, task)
     assert failed.status == TaskStatus.FAILED
-    assert "MailError" in failed.error
+    assert failed.error == runner.USER_ERROR_MESSAGES["MailError"]
+    assert "SMTP server unavailable" not in failed.error
     assert event_types(db, task)[-1] == "task.failed"
     db.expire_all()
     [effect] = db.scalars(select(SideEffect).where(SideEffect.task_id == task.id))
@@ -812,3 +814,45 @@ def test_cancel_before_the_sender_stops_the_email(db, task, llm, outbox, monkeyp
     assert fresh_task(db, task).status == TaskStatus.CANCELLED
     types = event_types(db, task)
     assert not {"task.completed", "task.rejected", "task.failed", "side_effect.done"} & set(types)
+
+
+# Tasks 12-13 fix round 1: the stored error is a message for the user, not the exception
+
+
+def failed_event_error(db, task) -> str:
+    db.expire_all()
+    return db.scalar(
+        select(TaskEvent.payload["error"].astext).where(
+            TaskEvent.task_id == task.id, TaskEvent.type == "task.failed"
+        )
+    )
+
+
+def test_an_unexpected_exception_is_stored_as_a_generic_message(db, task, llm, caplog):
+    secret = "connection string postgres://admin:hunter2@db/internal"
+    llm(happy_script(planner=[RuntimeError(secret)]))
+
+    with pytest.raises(RuntimeError):
+        run_segment(task.id)
+
+    failed = fresh_task(db, task)
+    assert failed.status == TaskStatus.FAILED
+    assert failed.error == runner.INTERNAL_ERROR_MESSAGE
+    assert secret not in failed.error
+    assert secret not in failed_event_error(db, task)
+    # The full error stays in the server log.
+    assert f"RuntimeError: {secret}" in caplog.text
+
+
+def test_research_that_fails_every_tool_call_gets_a_readable_message(db, task, llm, monkeypatch):
+    monkeypatch.setattr(
+        nodes, "run_tool", lambda name, arguments: f"{nodes.TOOL_ERROR_PREFIX} provider down"
+    )
+    llm(happy_script())
+
+    assert run_segment(task.id) == "failed"
+
+    failed = fresh_task(db, task)
+    assert failed.error == "The research step failed: every search attempt failed."
+    assert "provider down" not in failed.error
+    assert failed_event_error(db, task) == failed.error
