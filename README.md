@@ -306,5 +306,7 @@ frontend/
   Dockerfile           multi-stage Next.js standalone build
   app/                 pages: /login, /register, /tasks, /tasks/[id], /approvals
   components/          task form, timeline, agent graph, approval panel
-docs/superpowers/      design spec and plan
+docker/postgres/       creates the test database on first start
+docs/design/           design spec (architecture and decisions)
+docs/plans/            implementation plan
 ```

@@ -1,36 +1,28 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# AgentFlow frontend
 
-## Getting Started
+Next.js 16 app for AgentFlow. It covers login, the task list, new tasks, a live task view with the agent graph and timeline, and the approval inbox. The root [README](../README.md) describes the whole system.
 
-First, run the development server:
+## Layout
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+```
+app/          routes: /login, /register, /tasks, /tasks/[id], /approvals
+components/   task form, timeline, agent graph, approval panel, nav, status badge
+lib/          api.ts (typed API client), types.ts (API types), useTaskEvents.ts (live event stream)
+proxy.ts      redirects visitors without a session cookie to /login
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## How it talks to the API
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+The browser only calls same-origin `/api/*`. `next.config.ts` rewrites these calls to `API_URL` (default `http://localhost:8000`), which keeps the httpOnly `access_token` cookie first-party. `API_URL` is read at **build time**, so pass it as a build argument when you build the Docker image.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Development
 
-## Learn More
+```bash
+cp .env.local.example .env.local   # set API_URL if the API is not on :8000
+npm install
+npm run dev                        # http://localhost:3000
+npm run lint
+npm run build
+```
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Before you change Next.js code, read the guides in `node_modules/next/dist/docs/`. This version has breaking changes; `AGENTS.md` explains more.
