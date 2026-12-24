@@ -81,15 +81,33 @@ def _deliveries(job: Task) -> int:
     return int(count)
 
 
-def _attempt(
-    job: Task, task_id: uuid.UUID, busy_retries: int, segment: Callable[[bool], str]
-) -> str:
-    """Run `segment(final_attempt)`, retrying busy waits and retryable errors."""
-    if _deliveries(job) > MAX_DELIVERIES:
-        logger.error("job %s for task %s keeps being redelivered", job.request.id, task_id)
+def _fail_poisoned(job: Task, task_id: uuid.UUID, busy_retries: int) -> str:
+    """Fail the task of a message that keeps killing its worker; retry if that fails."""
+    try:
         return fail_task(
             task_id, f"The job was delivered more than {MAX_DELIVERIES} times without finishing"
         )
+    except RETRYABLE_ERRORS as error:
+        # The retry is a new message, so it would start a fresh delivery count: mark it
+        # so it only records the failure.
+        raise job.retry(
+            exc=error,
+            countdown=BUSY_COUNTDOWN_SECONDS,
+            kwargs={"busy_retries": busy_retries, "poisoned": True},
+        ) from error
+
+
+def _attempt(
+    job: Task,
+    task_id: uuid.UUID,
+    busy_retries: int,
+    poisoned: bool,
+    segment: Callable[[bool], str],
+) -> str:
+    """Run `segment(final_attempt)`, retrying busy waits and retryable errors."""
+    if poisoned or _deliveries(job) > MAX_DELIVERIES:
+        logger.error("job %s for task %s keeps being redelivered", job.request.id, task_id)
+        return _fail_poisoned(job, task_id, busy_retries)
     failures = job.request.retries - busy_retries
     try:
         return segment(failures >= MAX_RETRIES)
@@ -116,17 +134,19 @@ def _attempt(
 
 
 @celery_app.task(name="agentflow.run_task", **JOB_OPTIONS)
-def run_task(self: Task, task_id: str, busy_retries: int = 0) -> str:
+def run_task(self: Task, task_id: str, busy_retries: int = 0, poisoned: bool = False) -> str:
     task_uuid = uuid.UUID(task_id)
 
     def segment(final_attempt: bool) -> str:
         return run_segment(task_uuid, final_attempt=final_attempt)
 
-    return _attempt(self, task_uuid, busy_retries, segment)
+    return _attempt(self, task_uuid, busy_retries, poisoned, segment)
 
 
 @celery_app.task(name="agentflow.resume_task", **JOB_OPTIONS)
-def resume_task(self: Task, task_id: str, approval_id: str, busy_retries: int = 0) -> str:
+def resume_task(
+    self: Task, task_id: str, approval_id: str, busy_retries: int = 0, poisoned: bool = False
+) -> str:
     task_uuid = uuid.UUID(task_id)
 
     def segment(final_attempt: bool) -> str:
@@ -136,7 +156,7 @@ def resume_task(self: Task, task_id: str, approval_id: str, busy_retries: int = 
             return current_status(task_uuid)
         return run_segment(task_uuid, resume=decision, final_attempt=final_attempt)
 
-    return _attempt(self, task_uuid, busy_retries, segment)
+    return _attempt(self, task_uuid, busy_retries, poisoned, segment)
 
 
 @setup_logging.connect

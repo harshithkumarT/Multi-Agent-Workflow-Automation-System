@@ -492,6 +492,9 @@ def test_resume_job_for_a_pending_approval_does_nothing(db, task, llm, outbox):
 def redis_cleanup(settings):
     import redis
 
+    from conftest import require_test_redis
+
+    require_test_redis(settings.redis_url)
     yield
     with redis.Redis.from_url(settings.redis_url) as client:
         client.flushdb()
@@ -601,6 +604,7 @@ def test_a_stale_resume_redelivered_after_a_crash_does_not_answer_the_new_draft(
 
     assert status == "awaiting_approval"
     assert agent_calls(fake, "executor") == 2
+    assert checkpoint_values(task)["change_request_count"] == 1
     old, new = approvals(db, task)
     assert new.status == ApprovalStatus.PENDING
     assert new.payload["email_subject"] == "Agent frameworks 2"
@@ -675,3 +679,107 @@ def test_worker_process_init_replaces_inherited_connection_pools():
 
     assert get_sync_engine().pool is not sync_pool
     assert get_async_engine().sync_engine.pool is not async_pool
+
+
+# Fix round 2
+
+
+def checkpoint_values(task) -> dict:
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    from app.db import psycopg_dsn
+    from app.workflow.graph import build_graph
+
+    with PostgresSaver.from_conn_string(psycopg_dsn()) as saver:
+        config = {"configurable": {"thread_id": str(task.id)}}
+        return build_graph(saver).get_state(config).values
+
+
+def database_error() -> OperationalError:
+    return OperationalError("UPDATE tasks", {}, Exception("connection lost"))
+
+
+def test_a_deterministic_failure_that_cannot_be_recorded_is_retried(
+    db, task, llm, outbox, monkeypatch, redis_cleanup
+):
+    from app.worker import run_task
+
+    bad = LLMOutputError("planner: output did not match Plan")
+    llm(happy_script(planner=[bad, bad]))
+    real_fail = runner._fail
+    calls = []
+
+    def fail_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise database_error()
+        return real_fail(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_fail", fail_once)
+
+    assert deliver(run_task, str(task.id)) == "failed"
+
+    assert len(calls) == 2
+    assert fresh_task(db, task).status == TaskStatus.FAILED
+    assert event_types(db, task).count("task.failed") == 1
+
+
+def test_a_poisoned_message_whose_failure_cannot_be_recorded_retries_to_fail(
+    db, task, monkeypatch, redis_cleanup
+):
+    from app import worker
+
+    monkeypatch.setattr(worker, "run_segment", lambda task_id, **kwargs: "running")
+    real_fail_task = worker.fail_task
+    calls = []
+
+    def fail_task_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise database_error()
+        return real_fail_task(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "fail_task", fail_task_once)
+    for _ in range(worker.MAX_DELIVERIES):
+        worker.run_task.apply(args=[str(task.id)], task_id="message-2", throw=True)
+
+    with pytest.raises(Retry) as retry:
+        worker.run_task.apply(args=[str(task.id)], task_id="message-2", throw=True)
+    kwargs = retry.value.sig.kwargs
+    assert kwargs["poisoned"] is True
+    result = worker.run_task.apply(
+        args=[str(task.id)], kwargs=kwargs, task_id="message-2", retries=1, throw=True
+    )
+
+    assert result.get() == "failed"
+    assert fresh_task(db, task).status == TaskStatus.FAILED
+    assert event_types(db, task).count("task.failed") == 1
+
+
+def test_a_job_that_misses_the_lock_never_fails_the_task(db, task, llm, held_lock, monkeypatch):
+    llm(happy_script())
+    held_lock(task.id)
+
+    def database_down(task_id, resume):
+        raise database_error()
+
+    monkeypatch.setattr(runner, "_lock_miss_verdict", database_down)
+
+    with pytest.raises(TaskBusy):
+        run_segment(task.id, final_attempt=True)
+
+    assert fresh_task(db, task).status == TaskStatus.QUEUED
+    assert event_types(db, task) == []
+
+
+def test_an_approval_without_an_interrupt_id_is_still_accepted(db, task, llm, outbox):
+    llm(happy_script())
+    run_segment(task.id)
+    [approval] = approvals(db, task)
+    db.execute(update(Approval).where(Approval.id == approval.id).values(interrupt_id=None))
+    db.commit()
+
+    status = run_segment(task.id, resume=decide(db, approval, ApprovalStatus.APPROVED))
+
+    assert status == "completed"
+    assert len(outbox) == 1

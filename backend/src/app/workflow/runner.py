@@ -174,7 +174,9 @@ def run_segment(
             raise
         except DETERMINISTIC_ERRORS as error:
             logger.warning("task %s failed", task_id, exc_info=True)
-            return _fail_safely(task_id, error)
+            # If recording the failure fails, that (retryable) error propagates and the
+            # job is retried, rather than leaving the task `running` with nothing queued.
+            return _fail(task_id, error)
         except Exception as error:
             # Not retried either; keep the traceback for the job's own failure record.
             logger.exception("task %s failed unexpectedly", task_id)
@@ -198,22 +200,34 @@ def _while_locked(task_id: uuid.UUID, resume: dict | None) -> str:
     It has, if the task is still queued (a run job) or its newest approval is the
     decided one this job carries (a resume job, possibly enqueued while the job that
     recorded the approval was still releasing the lock). Otherwise it is a duplicate.
+    This job does not own the task, so nothing here may fail it: if the check itself
+    errors, the job is simply retried as busy.
     """
+    try:
+        status, busy = _lock_miss_verdict(task_id, resume)
+    except Exception as error:
+        raise TaskBusy(f"task {task_id} is locked and its state is unknown") from error
+    if busy:
+        raise TaskBusy(f"task {task_id} is being run by another job")
+    if status not in (NOT_FOUND, *TERMINAL_STATUSES):
+        logger.info("task %s is already being run; skipping a duplicate job", task_id)
+    return status
+
+
+def _lock_miss_verdict(task_id: uuid.UUID, resume: dict | None) -> tuple[str, bool]:
+    """(status, whether this job still has work to do) for a task another job holds."""
     with sync_session() as session:
         status = session.scalar(select(Task.status).where(Task.id == task_id))
         if status is None:
-            return NOT_FOUND
+            return NOT_FOUND, False
         if status in TERMINAL_STATUSES:
-            return status.value
+            return status.value, False
         if resume is None:
             busy = status == TaskStatus.QUEUED
         else:
             busy = _is_latest_decision(session, task_id, resume)
         session.commit()
-    if busy:
-        raise TaskBusy(f"task {task_id} is being run by another job")
-    logger.info("task %s is already being run; skipping a duplicate job", task_id)
-    return status.value
+    return status.value, busy
 
 
 def _start(task_id: uuid.UUID, resume: dict | None) -> Task | str:
@@ -292,15 +306,21 @@ def _run_graph(task: Task, resume: dict | None) -> str:
 
 
 def _answers(resume: dict, interrupt_id: str) -> bool:
-    """Whether the decision's approval was recorded for this interrupt."""
+    """Whether the decision's approval was recorded for this interrupt.
+
+    Approvals recorded before interrupt ids were stored (NULL) are accepted; the
+    stale-resume check in _start still applies to them.
+    """
     try:
         approval_id = uuid.UUID(str(resume.get("approval_id")))
     except ValueError:
         return False
     with sync_session() as session:
-        recorded = session.scalar(select(Approval.interrupt_id).where(Approval.id == approval_id))
+        row = session.execute(
+            select(Approval.interrupt_id).where(Approval.id == approval_id)
+        ).first()
         session.commit()
-    return recorded is not None and recorded == interrupt_id
+    return row is not None and row.interrupt_id in (None, interrupt_id)
 
 
 def _pause(task_id: uuid.UUID, values: dict, interrupt: Interrupt) -> str:
