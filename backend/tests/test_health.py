@@ -19,15 +19,17 @@ async def test_health_reports_every_component(client):
 
 @pytest.mark.parametrize("component", ["database", "redis"])
 async def test_health_returns_503_and_names_the_failing_component(client, monkeypatch, component):
-    with monkeypatch.context() as patch:
-        patch.setenv(*UNREACHABLE[component])
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv(*UNREACHABLE[component])
+            get_settings.cache_clear()
+            await dispose_engines()
+
+            response = await client.get("/health")
+    finally:
+        # Rebuild from the restored environment, even if the request blew up.
         get_settings.cache_clear()
         await dispose_engines()
-
-        response = await client.get("/health")
-
-    get_settings.cache_clear()
-    await dispose_engines()
 
     expected = {"status": "down", "database": "ok", "redis": "ok", component: "down"}
     assert response.status_code == 503

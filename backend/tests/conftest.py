@@ -56,6 +56,11 @@ def require_test_database(session) -> None:
         raise RuntimeError(f"refusing to modify non-test database {database!r}")
 
 
+def require_test_redis(url: str) -> None:
+    if redis.connection.parse_url(url).get("db", 0) == 0:
+        raise RuntimeError("refusing to flush Redis db 0; point TEST_REDIS_URL at another db")
+
+
 def truncate_all_tables() -> None:
     with sync_session() as session:
         require_test_database(session)
@@ -84,16 +89,25 @@ def settings():
 
 
 @pytest.fixture
-def db():
+def clean_database():
+    """Leaves the test database empty after the test."""
     with sync_session() as session:
-        yield session
+        require_test_database(session)
+    yield
     truncate_all_tables()
 
 
 @pytest.fixture
-async def client(settings):
+def db(clean_database):
+    with sync_session() as session:
+        yield session
+
+
+@pytest.fixture
+async def client(settings, clean_database):
     from app.main import app
 
+    require_test_redis(settings.redis_url)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as http_client:
