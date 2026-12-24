@@ -1,0 +1,19 @@
+# Development image for running backend commands in Linux. The source is
+# bind-mounted by docker-compose.yml; only the dependencies are baked in.
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.16 /uv /uvx /bin/
+
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN useradd --create-home --uid 1000 app && mkdir /app && chown app:app /app
+USER app
+WORKDIR /app
+
+# A new named volume mounted at /app/.venv is seeded from this directory,
+# including its ownership.
+COPY --chown=app:app pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project

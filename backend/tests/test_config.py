@@ -1,0 +1,55 @@
+import os
+
+import pytest
+from pydantic import ValidationError
+
+from app.config import Settings
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+    assert "DATABASE_URL" not in os.environ
+
+
+def test_defaults_work_for_local_development(clean_env):
+    settings = Settings(_env_file=None)
+
+    assert settings.app_env == "development"
+    assert settings.database_url == (
+        "postgresql+psycopg://agentflow:agentflow@localhost:5433/agentflow"
+    )
+    assert settings.redis_url == "redis://localhost:6380/0"
+    assert settings.frontend_origin == "http://localhost:3000"
+    assert settings.jwt_secret == "dev-insecure-secret-change-me"
+    assert settings.jwt_ttl_minutes == 60
+    assert (settings.groq_api_key, settings.gemini_api_key, settings.tavily_api_key) == ("", "", "")
+    assert settings.groq_model == "llama-3.3-70b-versatile"
+    assert (settings.smtp_host, settings.smtp_port) == ("localhost", 1025)
+    assert settings.smtp_from == "agentflow@localhost"
+    assert settings.embedding_dim == 768
+
+
+@pytest.mark.parametrize("scheme", ["postgres", "postgresql"])
+def test_hosted_postgres_urls_are_pointed_at_psycopg(clean_env, scheme):
+    settings = Settings(_env_file=None, database_url=f"{scheme}://u:p%40ss@db.example:5432/app")
+
+    assert settings.database_url == "postgresql+psycopg://u:p%40ss@db.example:5432/app"
+
+
+@pytest.mark.parametrize("secret", ["dev-insecure-secret-change-me", "too-short"])
+def test_production_refuses_a_weak_jwt_secret(clean_env, secret):
+    with pytest.raises(ValidationError, match="JWT_SECRET"):
+        Settings(_env_file=None, app_env="production", jwt_secret=secret)
+
+
+def test_secrets_are_not_shown_in_repr(clean_env):
+    settings = Settings(_env_file=None, groq_api_key="gsk-very-secret")
+
+    assert "gsk-very-secret" not in repr(settings)
+    assert settings.jwt_secret not in repr(settings)
+
+
+def test_the_test_suite_never_reads_the_env_file():
+    assert Settings.model_config["env_file"] is None

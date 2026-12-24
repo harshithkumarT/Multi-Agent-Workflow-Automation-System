@@ -1,0 +1,63 @@
+"""Application settings, read from the environment and backend/.env."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+DEV_JWT_SECRET = "dev-insecure-secret-change-me"
+MIN_JWT_SECRET_LENGTH = 32
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=BACKEND_DIR / ".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    app_env: str = "development"
+    database_url: str = Field(
+        "postgresql+psycopg://agentflow:agentflow@localhost:5433/agentflow", repr=False
+    )
+    redis_url: str = Field("redis://localhost:6380/0", repr=False)
+    frontend_origin: str = "http://localhost:3000"
+
+    jwt_secret: str = Field(DEV_JWT_SECRET, repr=False)
+    jwt_ttl_minutes: int = 60
+
+    groq_api_key: str = Field("", repr=False)
+    groq_model: str = "llama-3.3-70b-versatile"
+    gemini_api_key: str = Field("", repr=False)
+    tavily_api_key: str = Field("", repr=False)
+
+    smtp_host: str = "localhost"
+    smtp_port: int = 1025
+    smtp_from: str = "agentflow@localhost"
+
+    embedding_dim: int = 768
+
+    @field_validator("database_url")
+    @classmethod
+    def use_psycopg_driver(cls, url: str) -> str:
+        """Hosted providers hand out postgres:// URLs; we only ship psycopg 3."""
+        scheme, separator, rest = url.partition("://")
+        if scheme in ("postgres", "postgresql"):
+            return f"postgresql+psycopg{separator}{rest}"
+        return url
+
+    @model_validator(mode="after")
+    def require_strong_secret_in_production(self) -> "Settings":
+        if self.app_env == "production" and (
+            self.jwt_secret == DEV_JWT_SECRET or len(self.jwt_secret) < MIN_JWT_SECRET_LENGTH
+        ):
+            raise ValueError(
+                f"JWT_SECRET must be a private value of at least {MIN_JWT_SECRET_LENGTH} "
+                "characters when APP_ENV=production"
+            )
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

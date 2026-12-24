@@ -1,20 +1,71 @@
-from fastapi import FastAPI
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from redis.asyncio import Redis
+from sqlalchemy import text
 
-app = FastAPI()
+from app.config import get_settings
+from app.db import async_session, dispose_engines
+from app.logging import configure_logging
 
-# Allow requests from your Next.js frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+HEALTH_TIMEOUT_SECONDS = 5
 
-@app.get("/health")
-def health_check():
-    return {
-        "status": "ok",
-        "message": "Backend is running"
-    }
+logger = logging.getLogger(__name__)
+
+
+async def _check_database() -> None:
+    async with async_session() as session:
+        await session.execute(text("SELECT 1"))
+
+
+async def _check_redis() -> None:
+    async with Redis.from_url(get_settings().redis_url) as client:
+        await client.ping()
+
+
+async def _status(component: str, check: Awaitable[None]) -> str:
+    try:
+        await asyncio.wait_for(check, HEALTH_TIMEOUT_SECONDS)
+    except Exception:
+        logger.warning("health check failed: %s", component, exc_info=True)
+        return "down"
+    return "ok"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    yield
+    await dispose_engines()
+
+
+def create_app() -> FastAPI:
+    configure_logging()
+    app = FastAPI(title="Agent Workflow Platform", lifespan=lifespan)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[get_settings().frontend_origin],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    async def health(response: Response) -> dict[str, str]:
+        database, redis = await asyncio.gather(
+            _status("database", _check_database()),
+            _status("redis", _check_redis()),
+        )
+        healthy = database == redis == "ok"
+        if not healthy:
+            response.status_code = 503
+        return {"status": "ok" if healthy else "down", "database": database, "redis": redis}
+
+    return app
+
+
+app = create_app()
