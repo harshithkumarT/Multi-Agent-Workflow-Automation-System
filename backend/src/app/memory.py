@@ -12,6 +12,7 @@ import uuid
 from functools import cached_property, lru_cache
 from typing import Any, Literal, Protocol
 
+from celery.exceptions import SoftTimeLimitExceeded
 from google import genai
 from google.genai import types
 from pgvector.sqlalchemy import Vector
@@ -156,6 +157,8 @@ class PgVectorMemoryStore:
                     Memory(user_id=user_id, task_id=task_id, content=content, embedding=embedding)
                 )
                 session.commit()
+        except SoftTimeLimitExceeded:
+            raise  # the job's time limit: let the segment stop
         except Exception:
             logger.warning("could not save memory", exc_info=True)
 
@@ -165,6 +168,8 @@ class PgVectorMemoryStore:
                 found = session.scalar(select(exists().where(Memory.task_id == task_id)))
                 session.commit()
             return bool(found)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.warning("could not check for an existing memory", exc_info=True)
             return False
@@ -182,6 +187,8 @@ class PgVectorMemoryStore:
                 rows = session.scalars(nearest_query(user_id, embedding, k)).all()
                 session.commit()
             return list(rows)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.warning("memory search failed", exc_info=True)
             return []

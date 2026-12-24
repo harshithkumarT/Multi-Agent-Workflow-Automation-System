@@ -292,3 +292,38 @@ def test_has_task_reports_whether_a_task_is_remembered(db, store):
 def test_has_task_is_false_when_the_database_fails(db, store, monkeypatch):
     monkeypatch.setattr(memory, "sync_session", broken_session)
     assert store.has_task(uuid.uuid4()) is False
+
+
+class TimeLimitedEmbedder:
+    def embed(self, texts, *, purpose):
+        from celery.exceptions import SoftTimeLimitExceeded
+
+        raise SoftTimeLimitExceeded()
+
+
+@pytest.mark.parametrize("call", ["add", "search"])
+def test_a_job_time_limit_is_never_swallowed(db, call):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    task = make_task(db)
+    store = PgVectorMemoryStore(TimeLimitedEmbedder())
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        if call == "add":
+            store.add(task.user_id, task.id, "something")
+        else:
+            store.search(task.user_id, "something")
+
+
+def test_has_task_never_swallows_a_job_time_limit(db, store, monkeypatch):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    @contextmanager
+    def timed_out():
+        raise SoftTimeLimitExceeded()
+        yield
+
+    monkeypatch.setattr(memory, "sync_session", timed_out)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        store.has_task(uuid.uuid4())

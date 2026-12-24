@@ -72,6 +72,13 @@ RUNNING_GRACE_SECONDS = 900 + 120  # task_time_limit plus a margin
 # A task re-enqueued by one sweep is skipped by the sweeps that overlap it.
 RECONCILE_CLAIM_TTL_SECONDS = 120
 RECONCILE_BATCH_SIZE = 500
+# A task whose job is lost this many times is failed instead of re-enqueued again:
+# something about it keeps killing or losing its job.
+MAX_RECONCILES = 3
+RECONCILE_COUNT_TTL_SECONDS = 24 * 60 * 60
+TOO_MANY_RECONCILES_MESSAGE = (
+    "The task kept stalling and was stopped after 3 automatic restarts. Try again."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -254,12 +261,25 @@ def _stuck_tasks() -> list:
                 ),
             )
         )
+        # The longest stuck first, so a full batch never starves the oldest tasks.
+        .order_by(Task.updated_at, Task.id)
         .limit(RECONCILE_BATCH_SIZE)
     )
     with sync_session() as session:
         rows = session.execute(query).all()
         session.commit()
     return rows
+
+
+def _reconcile_count(task_id: uuid.UUID) -> int:
+    """Count one more reconcile of the task; the count lasts a day."""
+    key = f"reconcile-count:{task_id}"
+    redis = get_sync_redis()
+    with redis.pipeline(transaction=True) as pipeline:
+        pipeline.incr(key)
+        pipeline.expire(key, RECONCILE_COUNT_TTL_SECONDS, nx=True)
+        count, _ = pipeline.execute()
+    return int(count)
 
 
 def reconcile_stuck_tasks() -> int:
@@ -269,7 +289,8 @@ def reconcile_stuck_tasks() -> int:
     decision whose resume was never enqueued (`awaiting_approval` with a decided
     newest approval), and a segment whose job vanished (`running` past the time
     limit). It takes no task lock: the jobs themselves are idempotent (task lock,
-    stale-decision check, interrupt ids), and the delivery cap still bounds them.
+    stale-decision check, interrupt ids), and the delivery cap still bounds them. A
+    task found stuck again after MAX_RECONCILES re-enqueues (within a day) is failed.
     """
     enqueued = 0
     for row in _stuck_tasks():
@@ -277,10 +298,18 @@ def reconcile_stuck_tasks() -> int:
             claimed = get_sync_redis().set(
                 f"reconcile:{row.id}", 1, nx=True, ex=RECONCILE_CLAIM_TTL_SECONDS
             )
+            reconciles = _reconcile_count(row.id) if claimed else 0
         except RedisError:
             logger.warning("reconciler cannot reach Redis; ending this sweep", exc_info=True)
             break
         if not claimed:
+            continue
+        if reconciles > MAX_RECONCILES:
+            logger.error("task %s was reconciled %s times; failing it", row.id, MAX_RECONCILES)
+            try:
+                fail_task(row.id, TOO_MANY_RECONCILES_MESSAGE)
+            except Exception:
+                logger.exception("reconciler could not fail task %s", row.id)
             continue
         decided = row.approval_id is not None and row.approval_status != ApprovalStatus.PENDING
         try:
