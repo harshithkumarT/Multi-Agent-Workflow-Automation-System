@@ -1,6 +1,0 @@
-langgraph
-langchain
-langchain-groq
-python-dotenv
-fastapi
-uvicorn
