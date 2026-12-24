@@ -15,7 +15,7 @@ from typing import Any, Literal, Protocol
 from google import genai
 from google.genai import types
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Select, bindparam, select, text
+from sqlalchemy import Select, bindparam, exists, select, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -56,6 +56,10 @@ class MemoryStore(Protocol):
     def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> None: ...
 
     def search(self, user_id: uuid.UUID, query: str, k: int = 3) -> list[str]: ...
+
+    def has_task(self, task_id: uuid.UUID) -> bool:
+        """Whether a memory of this task is already stored."""
+        ...
 
 
 def normalise(vector: list[float]) -> list[float]:
@@ -154,6 +158,16 @@ class PgVectorMemoryStore:
                 session.commit()
         except Exception:
             logger.warning("could not save memory", exc_info=True)
+
+    def has_task(self, task_id: uuid.UUID) -> bool:
+        try:
+            with sync_session() as session:
+                found = session.scalar(select(exists().where(Memory.task_id == task_id)))
+                session.commit()
+            return bool(found)
+        except Exception:
+            logger.warning("could not check for an existing memory", exc_info=True)
+            return False
 
     def search(self, user_id: uuid.UUID, query: str, k: int = 3) -> list[str]:
         if not query.strip() or k < 1:

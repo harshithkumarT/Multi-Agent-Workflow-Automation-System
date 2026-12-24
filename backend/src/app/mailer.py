@@ -1,5 +1,6 @@
 """Outgoing email over SMTP. Only the workflow's sender node calls this."""
 
+import logging
 import smtplib
 from collections.abc import Callable
 from email.message import EmailMessage
@@ -7,6 +8,8 @@ from email.message import EmailMessage
 from app.config import get_settings
 
 SMTP_TIMEOUT_SECONDS = 20
+
+logger = logging.getLogger(__name__)
 
 type Mailer = Callable[..., None]
 
@@ -30,12 +33,21 @@ def smtp_send(*, to: str, subject: str, body: str, message_id: str) -> None:
     message["Message-ID"] = message_id
     message.set_content(body)
     try:
-        with smtplib.SMTP(
-            settings.smtp_host, settings.smtp_port, timeout=SMTP_TIMEOUT_SECONDS
-        ) as smtp:
-            smtp.send_message(message)
+        smtp = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=SMTP_TIMEOUT_SECONDS)
     except (smtplib.SMTPException, OSError) as error:
         raise MailError(f"could not send email: {type(error).__name__}: {error}") from error
+    try:
+        smtp.send_message(message)
+    except (smtplib.SMTPException, OSError) as error:
+        smtp.close()
+        raise MailError(f"could not send email: {type(error).__name__}: {error}") from error
+    # The server has accepted the message. A failure from here on must not be
+    # reported as a failed send, or a retry would deliver it twice.
+    try:
+        smtp.quit()
+    except (smtplib.SMTPException, OSError):
+        logger.warning("SMTP QUIT failed after the message was accepted", exc_info=True)
+        smtp.close()
 
 
 _override: Mailer | None = None

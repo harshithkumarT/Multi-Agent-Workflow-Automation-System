@@ -414,3 +414,132 @@ def test_approved_runs_sender_then_completes_and_remembers(run, db, task, monkey
     [memory] = db.scalars(select(Memory).where(Memory.task_id == task.id)).all()
     assert "Compare agent frameworks" in memory.content
     assert "Agent frameworks 1" in memory.content
+
+
+# Review fixes
+
+
+def test_reviewer_feedback_reaches_the_researcher_only_as_untrusted_content(run):
+    graph, config, llm, state = run(
+        happy_script(
+            researcher=research_turns() + research_turns(),
+            reviewer=[revise(f"Look again. {INJECTION}"), APPROVE],
+        )
+    )
+
+    graph.invoke(state, config)
+
+    second_pass = [c for c in llm.calls if c["agent"] == "researcher" and len(c["messages"]) == 1][
+        1
+    ]
+    brief = second_pass["messages"][0]["content"]
+    assert INJECTION in brief
+    assert INJECTION not in ENVELOPE.sub("", brief)
+
+
+def test_revision_pass_without_tool_calls_keeps_findings_and_sources(run):
+    graph, config, _llm, state = run(
+        happy_script(
+            researcher=research_turns("First findings.") + [ToolTurn(text=None)],
+            reviewer=[revise(), APPROVE],
+        )
+    )
+
+    graph.invoke(state, config)
+
+    snapshot = graph.get_state(config)
+    assert snapshot.next == ("approval_gate",)
+    assert snapshot.values["findings"] == "First findings."
+    assert snapshot.values["sources"] == ["https://x.dev"]
+
+
+def test_revision_pass_without_tool_calls_may_rewrite_the_findings(run):
+    graph, config, _llm, state = run(
+        happy_script(
+            researcher=research_turns("First findings.") + [ToolTurn(text="Rewritten findings.")],
+            reviewer=[revise(), APPROVE],
+        )
+    )
+
+    graph.invoke(state, config)
+
+    assert graph.get_state(config).values["findings"] == "Rewritten findings."
+
+
+def test_first_pass_without_any_tool_call_fails(run):
+    graph, config, _llm, state = run(happy_script(researcher=[ToolTurn(text="From memory.")]))
+
+    with pytest.raises(ResearchFailed, match="no tool was called"):
+        graph.invoke(state, config)
+
+
+def test_sources_accumulate_across_passes(run, tool_results):
+    _calls, script = tool_results
+    script.extend(
+        [
+            wrap_untrusted("q", "first https://one.dev"),
+            wrap_untrusted("q", "second https://two.dev https://one.dev"),
+        ]
+    )
+    graph, config, _llm, state = run(
+        happy_script(
+            researcher=research_turns() + research_turns(),
+            reviewer=[revise(), APPROVE],
+        )
+    )
+
+    graph.invoke(state, config)
+
+    assert graph.get_state(config).values["sources"] == ["https://one.dev", "https://two.dev"]
+
+
+def test_event_payloads_from_the_model_are_truncated(run, db, task):
+    long_query = "q" * 2000
+    graph, config, _llm, state = run(
+        happy_script(
+            researcher=[
+                ToolTurn(
+                    text=None,
+                    tool_calls=[
+                        ToolCall(id="c", name="web_search", arguments={"query": long_query})
+                    ],
+                ),
+                ToolTurn(text="found"),
+            ],
+            reviewer=[Review(verdict="approve", feedback="f" * 2000)],
+        )
+    )
+
+    graph.invoke(state, config)
+
+    db.expire_all()
+    events = {
+        e.type: e.payload
+        for e in db.scalars(select(TaskEvent).where(TaskEvent.task_id == task.id))
+        if e.type in ("tool.called", "review.verdict")
+    }
+    assert len(events["tool.called"]["arguments"]) == 500
+    assert len(events["review.verdict"]["feedback"]) == 500
+
+
+@pytest.mark.parametrize("field", ["report", "email_subject", "email_body"])
+def test_draft_fields_must_not_be_empty(field):
+    values = {"report": "r", "email_subject": "s", "email_body": "b", field: ""}
+    with pytest.raises(ValueError):
+        Draft(**values)
+
+
+def test_finalize_writes_one_memory_per_task(db, task, memory_store):
+    state = new_state(task_id=str(task.id), user_id=str(task.user_id), prompt=task.prompt)
+    state.update(
+        email_subject="Subject",
+        report="Report",
+        decision={"approval_id": str(uuid.uuid4()), "status": "approved", "feedback": None},
+        send_result={"message_id": "<m@agentflow>"},
+    )
+
+    assert nodes.finalize(state) == {"outcome": "completed"}
+    assert nodes.finalize(state) == {"outcome": "completed"}
+
+    db.expire_all()
+    assert len(db.scalars(select(Memory).where(Memory.task_id == task.id)).all()) == 1

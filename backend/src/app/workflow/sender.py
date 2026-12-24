@@ -3,9 +3,15 @@
 Each side effect has a row in `side_effects` with a unique idempotency key. The row
 is locked while the action runs, so a concurrent caller with the same key waits and
 then finds it `done`. A failed action is recorded as `failed` and runs again on the
-next call. One gap remains: if the process dies after the SMTP server accepted the
-message but before `done` is committed, a retry sends it again; the Message-ID is the
-key, so a receiver can drop the duplicate.
+next call. The mailer treats anything after the server accepted the message (such
+as a failed QUIT) as success, so it is never retried.
+
+Two windows remain in which a retry can deliver a second copy:
+- the process dies after the SMTP server accepted the message but before `done`
+  is committed;
+- the connection times out while waiting for the server's reply to the end of
+  DATA, so the server may have accepted a message the mailer reports as failed.
+Every copy carries the same Message-ID, so a receiver can drop the duplicate.
 """
 
 import logging
@@ -37,7 +43,11 @@ def run_side_effect(
     kind: str,
     action: Callable[[], dict],
 ) -> dict:
-    """Run `action` once for `key` and return its result; later calls return the stored one."""
+    """Run `action` once for `key` and return its result; later calls return the stored one.
+
+    Commits `session`, including anything the caller left pending in it, before
+    running the action and again after recording its outcome.
+    """
     session.execute(
         insert(SideEffect)
         .values(task_id=task_id, idempotency_key=key, kind=kind)
@@ -111,7 +121,8 @@ def sender(state: WorkflowState) -> dict:
         emit_event(session, task_id, "agent.started", "sender", {})
 
         key = f"{task_id}:send_email:{approval.id}"
-        message_id = f"<{key}@agentflow>"
+        # The key, with ":" (not allowed in a Message-ID's left part) replaced by ".".
+        message_id = f"<{task_id}.send_email.{approval.id}@agentflow>"
 
         def send() -> dict:
             send_email(to=recipient, subject=subject, body=body, message_id=message_id)
@@ -119,4 +130,5 @@ def sender(state: WorkflowState) -> dict:
 
         result = run_side_effect(session, task_id=task_id, key=key, kind="send_email", action=send)
         emit_event(session, task_id, "agent.completed", "sender", {"message_id": message_id})
-    return {"send_result": result}
+    # The address stays in side_effects; graph state (and its checkpoints) gets none.
+    return {"send_result": {"message_id": result["message_id"]}}

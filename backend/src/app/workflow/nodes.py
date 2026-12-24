@@ -46,7 +46,7 @@ MAX_CHANGE_REQUESTS = 3
 MAX_TOOL_CALLS_PER_PASS = 6
 
 TOOL_ERROR_PREFIX = "TOOL_ERROR:"
-EVENT_RESULT_CHARS = 500
+EVENT_TEXT_CHARS = 500  # longest model- or web-written text in an event payload
 MAX_SOURCES = 20
 URL = re.compile(r"https?://[^\s<>\"')\]]+")
 
@@ -65,9 +65,9 @@ class Review(BaseModel):
 
 
 class Draft(BaseModel):
-    report: str
-    email_subject: str
-    email_body: str
+    report: str = Field(min_length=1)
+    email_subject: str = Field(min_length=1)
+    email_body: str = Field(min_length=1)
 
 
 def emit(state: WorkflowState, type: str, agent: str, payload: dict[str, Any]) -> None:
@@ -100,9 +100,11 @@ def planner(state: WorkflowState) -> dict:
 def researcher_brief(state: WorkflowState) -> str:
     brief = f"Request:\n{state['prompt']}\n\nPlan:\n{numbered(state['plan'])}"
     if state.get("review_feedback") is not None:
+        # The reviewer read web-derived findings, so its feedback is data too.
+        feedback = wrap_untrusted("reviewer feedback", state["review_feedback"])
         previous = wrap_untrusted("previous findings", state["findings"])
         brief += (
-            f"\n\nThe reviewer asked for another pass. Their feedback:\n{state['review_feedback']}"
+            f"\n\nThe reviewer asked for another pass. Their feedback:\n{feedback}"
             f"\n\nYour previous findings:\n{previous}"
         )
     return brief
@@ -157,14 +159,17 @@ def researcher(state: WorkflowState) -> dict:
                     state,
                     "tool.called",
                     "researcher",
-                    {"name": call.name, "arguments": call.arguments},
+                    {
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments, default=str)[:EVENT_TEXT_CHARS],
+                    },
                 )
                 result = run_tool(call.name, call.arguments)
                 emit(
                     state,
                     "tool.result",
                     "researcher",
-                    {"name": call.name, "result": result[:EVENT_RESULT_CHARS]},
+                    {"name": call.name, "result": result[:EVENT_TEXT_CHARS]},
                 )
                 if result.startswith(TOOL_ERROR_PREFIX):
                     arguments = json.dumps(call.arguments, default=str)
@@ -187,16 +192,20 @@ def researcher(state: WorkflowState) -> dict:
             break
         turn = next_turn()
 
-    if succeeded == 0:
-        detail = "; ".join(failures) if failures else "no tool was called"
-        raise ResearchFailed(f"research failed: no tool call succeeded ({detail})")
+    first_pass = state["revision_count"] == 0
+    if executed and not succeeded:
+        raise ResearchFailed(f"research failed: every tool call failed ({'; '.join(failures)})")
+    if first_pass and not executed:
+        raise ResearchFailed("research failed: no tool was called")
 
-    findings = (turn.text or "").strip() or "(The researcher wrote no summary.)"
+    # A revision pass may answer the feedback from what it already has.
+    previous = "" if first_pass else state["findings"]
+    findings = (turn.text or "").strip() or previous or "(The researcher wrote no summary.)"
     if failures:
         findings += "\n\nTool calls that failed (not retried):\n" + "\n".join(
             f"- {failure}" for failure in failures
         )
-    sources = list(dict.fromkeys(sources))[:MAX_SOURCES]
+    sources = list(dict.fromkeys([*state["sources"], *sources]))[:MAX_SOURCES]
     emit(
         state,
         "agent.completed",
@@ -238,7 +247,7 @@ def reviewer(state: WorkflowState) -> dict:
         "reviewer",
         {
             "verdict": review.verdict,
-            "feedback": review.feedback,
+            "feedback": review.feedback[:EVENT_TEXT_CHARS],
             "revision_count": state["revision_count"],
             "forced": update.get("review_forced", False),
         },
@@ -330,6 +339,9 @@ def finalize(state: WorkflowState) -> dict:
             f'"{one_line(state["email_subject"], 150)}". '
             f"Report summary: {one_line(state['report'], 400)}"
         )
-        get_memory_store().add(uuid.UUID(state["user_id"]), uuid.UUID(state["task_id"]), summary)
+        store = get_memory_store()
+        # finalize re-runs if its job is redelivered; remember each task once.
+        if not store.has_task(uuid.UUID(state["task_id"])):
+            store.add(uuid.UUID(state["user_id"]), uuid.UUID(state["task_id"]), summary)
     emit(state, "agent.completed", "finalize", {"outcome": outcome})
     return {"outcome": outcome}

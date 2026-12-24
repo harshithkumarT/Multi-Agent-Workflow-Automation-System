@@ -278,3 +278,17 @@ def test_get_memory_store_returns_the_test_override(store):
         assert get_memory_store() is store
     finally:
         set_memory_store_for_tests(None)
+
+
+def test_has_task_reports_whether_a_task_is_remembered(db, store):
+    task = make_task(db)
+    assert store.has_task(task.id) is False
+
+    store.add(task.user_id, task.id, "remembered")
+
+    assert store.has_task(task.id) is True
+
+
+def test_has_task_is_false_when_the_database_fails(db, store, monkeypatch):
+    monkeypatch.setattr(memory, "sync_session", broken_session)
+    assert store.has_task(uuid.uuid4()) is False

@@ -191,6 +191,8 @@ def test_concurrent_callers_run_the_action_once(db, task):
 def test_sender_sends_once_to_the_task_recipient_with_the_key_as_message_id(db, task, sent):
     approval = add_approval(db, task)
     key = f"{task.id}:send_email:{approval.id}"
+    # RFC 5322 forbids ":" in a Message-ID's left part, so the key's colons become dots.
+    message_id = f"<{task.id}.send_email.{approval.id}@agentflow>"
 
     result = sender(state_for(task, approval.id))
     again = sender(state_for(task, approval.id))
@@ -200,17 +202,15 @@ def test_sender_sends_once_to_the_task_recipient_with_the_key_as_message_id(db, 
             "to": "boss@example.com",
             "subject": "Agent frameworks",
             "body": "Here is the comparison.",
-            "message_id": f"<{key}@agentflow>",
+            "message_id": message_id,
         }
     ]
-    assert (
-        result
-        == again
-        == {"send_result": {"to": "boss@example.com", "message_id": f"<{key}@agentflow>"}}
-    )
+    # The address stays out of graph state (and so out of checkpoints).
+    assert result == again == {"send_result": {"message_id": message_id}}
     [row] = side_effects(db, task)
     assert row.idempotency_key == key
     assert row.kind == "send_email"
+    assert row.result == {"to": "boss@example.com", "message_id": message_id}
 
 
 def test_sender_sends_the_draft_the_human_approved(db, task, sent):
@@ -284,7 +284,9 @@ def test_smtp_failure_marks_failed_and_a_retry_sends_exactly_one(db, task, sent)
     assert row.status == SideEffectStatus.DONE
 
 
-def test_graph_sends_once_after_approval_even_if_resumed_twice(db, task, sent, monkeypatch):
+@pytest.fixture
+def paused_graph(db, task, monkeypatch):
+    """A graph for `task` paused at the approval gate, and an approved decision for it."""
     set_memory_store_for_tests(PgVectorMemoryStore(HashEmbedder()))
     monkeypatch.setattr(
         nodes, "run_tool", lambda name, arguments: wrap_untrusted("q", "LangGraph https://x.dev")
@@ -302,26 +304,49 @@ def test_graph_sends_once_after_approval_even_if_resumed_twice(db, task, sent, m
             }
         )
     )
-    try:
-        graph = build_graph(InMemorySaver())
-        config = {"configurable": {"thread_id": str(task.id)}}
-        graph.invoke(
-            new_state(task_id=str(task.id), user_id=str(task.user_id), prompt=task.prompt), config
-        )
-        approval = add_approval(db, task)
-        decision = {"approval_id": str(approval.id), "status": "approved", "feedback": None}
+    graph = build_graph(InMemorySaver())
+    config = {"configurable": {"thread_id": str(task.id)}}
+    graph.invoke(
+        new_state(task_id=str(task.id), user_id=str(task.user_id), prompt=task.prompt), config
+    )
+    approval = add_approval(db, task)
+    decision = {"approval_id": str(approval.id), "status": "approved", "feedback": None}
+    yield graph, config, decision
+    set_llm_for_tests(None)
+    set_memory_store_for_tests(None)
 
-        graph.invoke(Command(resume=decision), config)
-        # A redelivered resume job replays the sender from the last checkpoint.
-        graph.update_state(config, {"send_result": None}, as_node="approval_gate")
-        graph.invoke(None, config)
-    finally:
-        set_llm_for_tests(None)
-        set_memory_store_for_tests(None)
+
+def test_graph_sends_once_when_the_sender_replays(paused_graph, sent):
+    graph, config, decision = paused_graph
+
+    graph.invoke(Command(resume=decision), config)
+    # A redelivered resume job replays the sender from the last checkpoint.
+    graph.update_state(config, {"send_result": None}, as_node="approval_gate")
+    graph.invoke(None, config)
 
     assert len(sent) == 1
     assert sent[0]["to"] == "boss@example.com"
     assert graph.get_state(config).values["outcome"] == "completed"
+
+
+def test_graph_sends_once_when_the_same_decision_resumes_twice(paused_graph, sent):
+    graph, config, decision = paused_graph
+
+    graph.invoke(Command(resume=decision), config)
+    graph.invoke(Command(resume=decision), config)
+
+    assert len(sent) == 1
+    assert graph.get_state(config).values["outcome"] == "completed"
+
+
+def test_recipient_never_enters_graph_state(paused_graph, sent):
+    graph, config, decision = paused_graph
+
+    graph.invoke(Command(resume=decision), config)
+
+    assert sent[0]["to"] == "boss@example.com"
+    for snapshot in graph.get_state_history(config):
+        assert "boss@example.com" not in repr(snapshot.values)
 
 
 # mailer
@@ -339,10 +364,60 @@ class FakeSMTP:
         return self
 
     def __exit__(self, *exc):
+        # Like smtplib.SMTP: leaving the block sends QUIT.
+        self.quit()
         return False
 
     def send_message(self, message):
         self.messages.append(message)
+
+    def quit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class QuitFailsSMTP(FakeSMTP):
+    """Accepts the message, then answers QUIT with an error."""
+
+    def quit(self):
+        raise smtplib.SMTPResponseException(451, b"closing badly")
+
+
+def test_send_email_ignores_a_failed_quit_after_the_message_was_accepted(monkeypatch, caplog):
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", QuitFailsSMTP)
+
+    send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    [smtp] = FakeSMTP.instances
+    assert len(smtp.messages) == 1
+    assert "QUIT" in caplog.text
+
+
+def test_failed_quit_still_records_the_send_as_done(db, task, monkeypatch):
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", QuitFailsSMTP)
+    approval = add_approval(db, task)
+
+    sender(state_for(task, approval.id))
+    sender(state_for(task, approval.id))
+
+    assert sum(len(smtp.messages) for smtp in FakeSMTP.instances) == 1
+    [row] = side_effects(db, task)
+    assert row.status == SideEffectStatus.DONE
+
+
+def test_send_email_raises_mail_error_when_the_message_is_refused(monkeypatch):
+    class RefusingSMTP(FakeSMTP):
+        def send_message(self, message):
+            raise smtplib.SMTPDataError(554, b"rejected")
+
+    monkeypatch.setattr(smtplib, "SMTP", RefusingSMTP)
+
+    with pytest.raises(MailError, match="rejected"):
+        send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
 
 
 def test_send_email_uses_smtp_with_a_timeout_and_the_message_id(monkeypatch, settings):
