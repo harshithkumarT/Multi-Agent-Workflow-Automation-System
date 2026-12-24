@@ -331,3 +331,97 @@ def test_invalid_settings_are_reported_without_their_values(tmp_path, capsys, mo
     error = capsys.readouterr().err
     assert "JWT_SECRET" in error
     assert "gsk-secret-value" not in error and "too-short" not in error
+
+
+def test_an_out_path_that_is_a_directory_fails_before_any_model_call(db, tmp_path, capsys):
+    llm = FakeLLM(script(["alpha", "alpha"], [scores(), scores()]))
+
+    exit_code = run.main(
+        ["--out", str(tmp_path), "--dataset", str(write_dataset(tmp_path, ROWS))], llm=llm
+    )
+
+    assert exit_code == 2
+    assert "directory" in capsys.readouterr().err
+    assert llm.calls == []
+
+
+def test_an_unwritable_out_directory_fails_before_any_model_call(db, tmp_path, capsys):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    llm = FakeLLM(script(["alpha", "alpha"], [scores(), scores()]))
+    try:
+        exit_code = run.main(
+            ["--out", str(locked / "r.json"), "--dataset", str(write_dataset(tmp_path, ROWS))],
+            llm=llm,
+        )
+    finally:
+        locked.chmod(0o700)
+
+    assert exit_code == 2
+    assert "writable" in capsys.readouterr().err
+    assert llm.calls == []
+
+
+def test_a_database_error_on_one_row_is_recorded_and_the_run_goes_on(db, tmp_path, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    real_create = run.create_eval_task
+    calls = {"n": 0}
+
+    def flaky_create(prompt, user_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OperationalError("insert", {}, Exception("connection reset"))
+        return real_create(prompt, user_id)
+
+    monkeypatch.setattr(run, "create_eval_task", flaky_create)
+    out = tmp_path / "r.json"
+    llm = FakeLLM(script(["alpha"], [scores(5)]))
+
+    exit_code = run.main(
+        ["--out", str(out), "--dataset", str(write_dataset(tmp_path, ROWS))], llm=llm
+    )
+
+    assert exit_code == 1  # a failed row fails the run, but the run finished
+    written = json.loads(out.read_text(encoding="utf-8"))
+    first, second = written["rows"]
+    assert first["error"].startswith("database: OperationalError")
+    assert first["task_id"] is None
+    assert second["error"] is None and second["scores"]["relevance"] == 5
+
+
+def test_a_database_error_reading_usage_keeps_the_rows_scores(db, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    def down(task_id):
+        raise OperationalError("select", {}, Exception("connection reset"))
+
+    monkeypatch.setattr(run, "usage", down)
+    llm = FakeLLM(script(["alpha"], [scores(4)]))
+
+    report = run.evaluate(ROWS[:1], llm)
+
+    [row] = report.rows
+    assert row.scores is not None and row.scores.relevance == 4
+    assert row.error.startswith("usage: OperationalError")
+
+
+def test_results_are_written_after_every_row(db, tmp_path, monkeypatch):
+    out = tmp_path / "r.json"
+    seen_before_row: list = []
+    real_evaluate_row = run.evaluate_row
+
+    def watching(row, llm, user_id):
+        seen_before_row.append(
+            len(json.loads(out.read_text(encoding="utf-8"))["rows"]) if out.exists() else 0
+        )
+        return real_evaluate_row(row, llm, user_id)
+
+    monkeypatch.setattr(run, "evaluate_row", watching)
+    llm = FakeLLM(script(["alpha", "alpha"], [scores(), scores()]))
+
+    run.main(["--out", str(out), "--dataset", str(write_dataset(tmp_path, ROWS))], llm=llm)
+
+    assert seen_before_row == [0, 1]
+    assert len(json.loads(out.read_text(encoding="utf-8"))["rows"]) == 2

@@ -12,10 +12,11 @@ Exit status: 0 passed; 1 mean relevance below the threshold or a row failed;
 
 import argparse
 import logging
+import os
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -57,7 +58,7 @@ class Row(BaseModel):
 
 class RowResult(BaseModel):
     id: str
-    task_id: uuid.UUID
+    task_id: uuid.UUID | None  # None if the row's task could not be created
     error: str | None = None
     report: str = ""
     scores: judge.Score | None = None
@@ -192,7 +193,11 @@ def describe(error: Exception) -> str:
 
 def evaluate_row(row: Row, llm: LLM, user_id: uuid.UUID) -> RowResult:
     """Run and judge one row. A failure is recorded on the result, never raised."""
-    task_id = create_eval_task(row.prompt, user_id)
+    try:
+        task_id = create_eval_task(row.prompt, user_id)
+    except SQLAlchemyError as error:
+        logger.warning("eval row %s: could not create its task", row.id, exc_info=True)
+        return RowResult(id=row.id, task_id=None, error=f"database: {describe(error)}")
     result = RowResult(id=row.id, task_id=task_id)
     graph = build_graph(InMemorySaver())
     config = {"configurable": {"thread_id": str(task_id)}}
@@ -229,7 +234,14 @@ def evaluate_row(row: Row, llm: LLM, user_id: uuid.UUID) -> RowResult:
             logger.warning("judging eval row %s failed", row.id, exc_info=True)
             result.error = f"judge: {describe(error)}"
 
-    return result.model_copy(update=usage(task_id))
+    try:
+        totals = usage(task_id)
+    except SQLAlchemyError as error:
+        logger.warning("eval row %s: could not read its usage", row.id, exc_info=True)
+        totals = {}
+        if result.error is None:
+            result.error = f"usage: {describe(error)}"
+    return result.model_copy(update=totals)
 
 
 def mean(values: Sequence[float | Decimal]) -> float | None:
@@ -252,19 +264,53 @@ def summarise(results: list[RowResult]) -> Means:
     )
 
 
-def evaluate(rows: Sequence[Row | dict], llm: LLM) -> Report:
-    """Run every row through the graph and the judge, one at a time."""
+def evaluate(
+    rows: Sequence[Row | dict], llm: LLM, on_row: Callable[[Report], None] | None = None
+) -> Report:
+    """Run every row through the graph and the judge, one at a time.
+
+    `on_row` gets the report so far after each row, so a long run that stops early
+    keeps what it paid for.
+    """
     parsed = [Row.model_validate(row) for row in rows]
     started_at = datetime.now(UTC)
+    model = get_settings().groq_model
     user_id = eval_user_id()
+    results: list[RowResult] = []
+
+    def report() -> Report:
+        return Report(
+            started_at=started_at, model=model, rows=list(results), means=summarise(results)
+        )
+
     with graph_dependencies(llm):
-        results = [evaluate_row(row, llm, user_id) for row in parsed]
-    return Report(
-        started_at=started_at,
-        model=get_settings().groq_model,
-        rows=results,
-        means=summarise(results),
-    )
+        for row in parsed:
+            results.append(evaluate_row(row, llm, user_id))
+            if on_row is not None:
+                on_row(report())
+    return report()
+
+
+def out_problem(out: Path) -> str | None:
+    """Why the report cannot be written to `out`, or None. Checked before any paid call."""
+    if out.is_dir():
+        return f"--out {out} is a directory; give the path of a .json file"
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return f"cannot create {out.parent}: {error.strerror or error}"
+    if not os.access(out.parent, os.W_OK | os.X_OK):
+        return f"{out.parent} is not writable"
+    if out.exists() and not os.access(out, os.W_OK):
+        return f"{out} is not writable"
+    return None
+
+
+def write_report(out: Path, report: Report) -> None:
+    """Replace `out` in one step, so a reader never sees half a report."""
+    partial = out.with_name(out.name + ".partial")
+    partial.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    partial.replace(out)
 
 
 def shown(value: float | None) -> str:
@@ -306,6 +352,10 @@ def main(argv: Sequence[str] | None = None, *, llm: LLM | None = None) -> int:
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     args = parser.parse_args(argv)
     out = args.out or RESULTS_DIR / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+    # Before any paid call, so a bad path cannot waste a run.
+    problem = out_problem(out)
+    if problem is not None:
+        return cannot_start(problem)
 
     try:
         if llm is None:
@@ -317,10 +367,8 @@ def main(argv: Sequence[str] | None = None, *, llm: LLM | None = None) -> int:
                 )
             llm = GroqLLM(settings)
         rows = load_rows(args.dataset)
-        # Before any paid call, so a bad path cannot waste a run.
-        out.parent.mkdir(parents=True, exist_ok=True)
-        report = evaluate(rows, llm)
-        out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        report = evaluate(rows, llm, on_row=lambda so_far: write_report(out, so_far))
+        write_report(out, report)
     except SQLAlchemyError as error:
         logger.debug("database error", exc_info=True)
         return cannot_start(
