@@ -112,8 +112,17 @@ services:
 
   api:
     <<: *backend
-    # uvicorn (the image's default command). Not published: reach it through the edge
-    # at http://localhost:8080/api, or with `docker compose exec api ...`.
+    # Not published: reach it through the edge at http://localhost:8080/api, or with
+    # `docker compose exec api ...`. --root-path /api tells the app it is served
+    # under /api (the edge strips the prefix), so http://localhost:8080/api/docs loads
+    # its schema from /api/openapi.json; routes still match without the prefix.
+    command:
+      - uvicorn
+      - app.main:app
+      - --host=0.0.0.0
+      - --port=8000
+      - --timeout-graceful-shutdown=5
+      - --root-path=/api
     environment:
       <<: *backend-environment
       # The edge overwrites X-Forwarded-For with the address that connected to it,

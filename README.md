@@ -84,7 +84,8 @@ Requirements: Docker with Compose v2.24 or newer.
    python -c "import secrets; print(secrets.token_urlsafe(48))"
    ```
 
-   Then fill in the API keys:
+   Then fill in the API keys. If a value contains `$`, wrap it in single quotes
+   (`JWT_SECRET='abc$def'`): Compose would otherwise try to substitute it.
 
    | Variable | Needed for | Where to get it |
    |---|---|---|
@@ -108,14 +109,19 @@ Requirements: Docker with Compose v2.24 or newer.
    ```
 
 3. Open <http://localhost:8080>, register, and submit a task. Sent email lands in
-   Mailpit at <http://localhost:8025>; nothing is delivered to a real inbox.
+   Mailpit at <http://localhost:8025>; nothing is delivered to a real inbox. The API's
+   interactive docs are at <http://localhost:8080/api/docs>.
+
+   Use Chrome or Firefox locally: the stack runs in production mode, so the session
+   cookie is `Secure`, and Safari may refuse a `Secure` cookie on `http://localhost`
+   (log in then appears to do nothing). Serve the edge over HTTPS to use Safari.
 
 | Service | What it runs | Host address |
 |---|---|---|
 | `edge` | nginx: the only entry point; `/api/*` to the API, the rest to the frontend | 127.0.0.1:8080 |
 | `frontend` | Next.js standalone server | not published |
 | `migrate` | `alembic upgrade head` once per `up`, then exits | - |
-| `api` | uvicorn (API and SSE); starts after `migrate` succeeds | not published (`/api/health` through the edge) |
+| `api` | uvicorn (API and SSE); starts after `migrate` succeeds | not published (`/api/health` and the Swagger UI at `/api/docs` through the edge) |
 | `worker` | `celery -A app.worker worker --concurrency=4` | - |
 | `beat` | `celery -A app.worker beat`: the reconciler every 60 s (exactly one) | - |
 | `postgres` | `pgvector/pgvector:pg17` | 127.0.0.1:5433 |
