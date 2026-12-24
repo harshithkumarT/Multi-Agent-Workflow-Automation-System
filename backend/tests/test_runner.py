@@ -783,3 +783,32 @@ def test_an_approval_without_an_interrupt_id_is_still_accepted(db, task, llm, ou
 
     assert status == "completed"
     assert len(outbox) == 1
+
+
+def test_cancel_before_the_sender_stops_the_email(db, task, llm, outbox, monkeypatch):
+    llm(happy_script())
+    run_segment(task.id)
+    [approval] = approvals(db, task)
+    resume = decide(db, approval, ApprovalStatus.APPROVED)
+    real_sender = graph_module.sender
+
+    def cancel_then_send(state):
+        # The user cancels while the resume is between the gate and the send.
+        from app.db import sync_session
+
+        with sync_session() as session:
+            session.execute(
+                update(Task).where(Task.id == task.id).values(status=TaskStatus.CANCELLED)
+            )
+            session.commit()
+        return real_sender(state)
+
+    monkeypatch.setattr(graph_module, "sender", cancel_then_send)
+
+    status = run_segment(task.id, resume=resume)
+
+    assert status == "cancelled"
+    assert outbox == []
+    assert fresh_task(db, task).status == TaskStatus.CANCELLED
+    types = event_types(db, task)
+    assert not {"task.completed", "task.rejected", "task.failed", "side_effect.done"} & set(types)
