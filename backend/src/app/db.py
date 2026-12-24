@@ -4,9 +4,14 @@ The API uses async sessions; the worker and the graph use sync sessions. Callers
 commit explicitly. Engines are created on first use.
 """
 
+import json
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from datetime import date, datetime
+from decimal import Decimal
 from functools import lru_cache
+from typing import Any
 
 from sqlalchemy import Engine, create_engine, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
@@ -14,7 +19,27 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 
-ENGINE_OPTIONS = {"pool_pre_ping": True, "connect_args": {"connect_timeout": 5}}
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, uuid.UUID | Decimal):
+        return str(value)
+    if isinstance(value, datetime | date):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def json_dumps(value: Any) -> str:
+    """JSONB serializer: ids, timestamps and money are stored as strings."""
+    return json.dumps(value, default=_json_default)
+
+
+ENGINE_OPTIONS = {
+    "pool_pre_ping": True,
+    "connect_args": {"connect_timeout": 5},
+    "json_serializer": json_dumps,
+    # Bound values (memory text, embeddings, email drafts) stay out of logs and errors.
+    "hide_parameters": True,
+}
 
 
 @lru_cache

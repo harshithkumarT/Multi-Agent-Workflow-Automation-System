@@ -39,8 +39,6 @@ class Settings(BaseSettings):
     smtp_port: int = 1025
     smtp_from: str = "agentflow@localhost"
 
-    embedding_dim: int = 768
-
     @field_validator("database_url")
     @classmethod
     def use_psycopg_driver(cls, url: str) -> str:

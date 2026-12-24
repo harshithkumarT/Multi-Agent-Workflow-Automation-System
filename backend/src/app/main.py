@@ -12,7 +12,7 @@ from app.config import get_settings
 from app.db import async_session, dispose_engines
 from app.logging import configure_logging
 from app.redis_client import close_redis
-from app.routes import auth
+from app.routes import auth, events
 
 HEALTH_TIMEOUT_SECONDS = 5
 
@@ -58,6 +58,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(auth.router)
+    app.include_router(events.router)
 
     @app.get("/health")
     async def health(response: Response) -> dict[str, str]:
