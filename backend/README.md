@@ -43,16 +43,23 @@ Settings come from the environment and `backend/.env` (`src/app/config.py`). Cop
 app refuses to start unless `JWT_SECRET` is a private value of at least 32
 characters, and the session cookie is marked `Secure`.
 
+Mail goes to Mailpit unless `SMTP_*` are set. For a real provider set `SMTP_HOST`,
+`SMTP_PORT` and `SMTP_FROM`; `SMTP_STARTTLS=true` upgrades the connection with a
+verifying TLS context, and `SMTP_USERNAME`/`SMTP_PASSWORD` log in (`src/app/mailer.py`).
+
 ## Production image
 
-`Dockerfile` builds the image that `docker-compose.yml` runs as `api`, `worker` and
-`beat`: `python:3.12-slim`, runtime dependencies only (`uv sync --frozen --no-dev`),
-a non-root user, and no `.env` (see `.dockerignore`; Compose passes `backend/.env`
-in as environment variables). The default command runs `alembic upgrade head` and
-then uvicorn; the worker and beat override it.
+`Dockerfile` builds the image that `docker-compose.yml` runs as `migrate`, `api`,
+`worker` and `beat`: `python:3.12-slim`, runtime dependencies only
+(`uv sync --frozen --no-dev`), a non-root user, and no `.env` or host caches (see
+`.dockerignore`; Compose passes `../docker/backend.env` and then `backend/.env` in as
+environment variables). The default command is uvicorn; `migrate` runs
+`alembic upgrade head` once before the others start, and the worker and beat
+override the command.
 
 Requests larger than 64 KiB are refused with 413 (`MAX_REQUEST_BODY_BYTES` in
-`src/app/main.py`).
+`src/app/main.py`). Jobs are redelivered after a 20-minute visibility timeout and
+requeued on a warm shutdown after 50 seconds (`src/app/worker.py`).
 
 ## The dev container's virtualenv
 

@@ -4,8 +4,9 @@ A user submits a multi-step request, for example *"Research AI agent frameworks,
 compare them, prepare a report and email it to my manager."* A team of agents plans
 the work, researches it with web tools, reviews its own output, and drafts the report
 and the email. Then the workflow **stops and waits for a human**. Only after someone
-approves the draft does anything leave the system, and the email is sent **exactly
-once**, even across retries, worker crashes and repeated clicks.
+approves the draft does anything leave the system, and the email is sent **at most
+once per approval**, even across retries, worker crashes and repeated clicks (with two
+narrow, documented exceptions; see [below](#why-an-email-is-never-sent-twice)).
 
 The parts a chatbot does not have are the point of the project:
 
@@ -23,14 +24,17 @@ Redis, PostgreSQL 17 with pgvector, Groq (LLM), Tavily (web search), Gemini
 ```mermaid
 sequenceDiagram
     participant B as Browser
+    participant E as nginx (edge)
     participant F as Next.js (frontend)
     participant A as FastAPI (api)
     participant P as PostgreSQL
     participant R as Redis
     participant W as Celery worker
 
-    B->>F: POST /api/tasks
-    F->>A: POST /tasks (same-origin rewrite)
+    B->>E: GET pages (proxied to Next.js)
+    E->>F: pages
+    B->>E: POST /api/tasks
+    E->>A: POST /tasks (/api removed, X-Forwarded-For set)
     A->>P: insert task, event task.created
     A->>R: enqueue run_task(task_id)
     A-->>B: 202 Accepted
@@ -38,9 +42,9 @@ sequenceDiagram
     W->>P: planner → researcher ⇄ reviewer → executor (checkpoint after every step)
     W->>P: graph interrupts at approval_gate: approval row, status awaiting_approval
     Note over W: the job returns; no worker is held while waiting
-    B->>F: GET /api/tasks/{id}/events (SSE, replayed from the events table)
-    B->>F: POST /api/approvals/{id}/decision
-    F->>A: decision (first one wins, 409 for the rest)
+    B->>E: GET /api/tasks/{id}/events (SSE, unbuffered, replayed from the events table)
+    B->>E: POST /api/approvals/{id}/decision
+    E->>A: decision (first one wins, 409 for the rest)
     A->>R: enqueue resume_task(task_id, approval_id)
     W->>P: resume from the checkpoint → sender (idempotent) → finalize
     W->>P: event task.completed
@@ -72,7 +76,15 @@ Task status values: `queued`, `running`, `awaiting_approval`, `completed`,
 
 Requirements: Docker with Compose v2.24 or newer.
 
-1. Copy `backend/.env.example` to `backend/.env` and fill in:
+1. Copy `backend/.env.example` to `backend/.env`. **Before the first start, set
+   `JWT_SECRET` to 32 or more random characters**; the stack refuses to start without
+   it. Generate one with:
+
+   ```sh
+   python -c "import secrets; print(secrets.token_urlsafe(48))"
+   ```
+
+   Then fill in the API keys:
 
    | Variable | Needed for | Where to get it |
    |---|---|---|
@@ -83,6 +95,9 @@ Requirements: Docker with Compose v2.24 or newer.
 
    The Compose stack runs with `APP_ENV=production`, which refuses to start the
    backend with a JWT secret shorter than 32 characters or the development default.
+   It is set from `AGENTFLOW_APP_ENV` (default `production`), not from `APP_ENV`, so an
+   `APP_ENV` exported in your shell for host development cannot downgrade the stack;
+   `AGENTFLOW_APP_ENV=development docker compose up -d` does so on purpose.
    Registration, login and the health check work without the API keys; running a
    task needs at least Groq and Tavily.
 
@@ -92,13 +107,15 @@ Requirements: Docker with Compose v2.24 or newer.
    docker compose up --build -d
    ```
 
-3. Open <http://localhost:3000>, register, and submit a task. Sent email lands in
+3. Open <http://localhost:8080>, register, and submit a task. Sent email lands in
    Mailpit at <http://localhost:8025>; nothing is delivered to a real inbox.
 
 | Service | What it runs | Host address |
 |---|---|---|
-| `frontend` | Next.js standalone server; proxies `/api/*` to the API | 127.0.0.1:3000 |
-| `api` | `alembic upgrade head`, then uvicorn (API and SSE) | 127.0.0.1:8000 (`/docs`, `/health`) |
+| `edge` | nginx: the only entry point; `/api/*` to the API, the rest to the frontend | 127.0.0.1:8080 |
+| `frontend` | Next.js standalone server | not published |
+| `migrate` | `alembic upgrade head` once per `up`, then exits | - |
+| `api` | uvicorn (API and SSE); starts after `migrate` succeeds | not published (`/api/health` through the edge) |
 | `worker` | `celery -A app.worker worker --concurrency=4` | - |
 | `beat` | `celery -A app.worker beat`: the reconciler every 60 s (exactly one) | - |
 | `postgres` | `pgvector/pgvector:pg17` | 127.0.0.1:5433 |
@@ -106,13 +123,34 @@ Requirements: Docker with Compose v2.24 or newer.
 | `mailpit` | catches outgoing email | 127.0.0.1:1025 (SMTP), 127.0.0.1:8025 (UI) |
 
 Every port is bound to loopback only. `docker compose down` stops the stack and keeps
-the data volumes; `docker compose down -v` deletes the database too.
+the data volumes; `docker compose down -v` deletes the database too. To debug the api
+or frontend directly, use `docker compose exec api ...`; they are deliberately not
+published, because the API trusts the edge's `X-Forwarded-For` (see
+[the edge](#the-edge-and-client-addresses)).
+
+Migrations run in the one-shot `migrate` service. The api, worker and beat wait for it
+to exit successfully, so no process sees an old schema, and scaling the api never
+starts several migrations at once.
 
 The frontend's `API_URL` is fixed when the image is built (the `/api` rewrite is
-compiled in), so it is a build argument in `docker-compose.yml`, not a runtime
-setting. To deploy for real, put a TLS-terminating proxy in front of the frontend
-(the session cookie is `Secure` in production) and replace Mailpit with a real SMTP
-server (`SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`).
+compiled in), so it is a build argument in `docker-compose.yml`. Behind the edge,
+`/api` never reaches Next.js; the rewrite serves `npm run dev` and direct use.
+
+**Email provider.** Without SMTP settings, mail goes to Mailpit (the container
+defaults are in `docker/backend.env`; `backend/.env` is read after it and wins). For
+a real provider, set in `backend/.env`:
+
+```sh
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_FROM=reports@example.com
+SMTP_STARTTLS=true          # upgrade with STARTTLS; certificate and host name are verified
+SMTP_USERNAME=apikey        # log in when set
+SMTP_PASSWORD=...
+```
+
+To deploy for real, terminate TLS at (or in front of) the edge; the session cookie is
+`Secure` in production.
 
 ## Local development
 
@@ -188,16 +226,22 @@ The sender node goes through `run_side_effect` (`backend/src/app/workflow/sender
    sends. The task row stays locked until the outcome is recorded, so a cancel either
    lands first (nothing is sent) or waits for the send to finish.
 4. It sends, then records `done` with the result. A failed send is recorded `failed`
-   and the job's retry sends again, once.
+   and the job retries it, up to 3 times with backoff, then fails the task. Each retry
+   finds the row `failed`, not `done`, and sends again.
 5. The sender only runs for an approval that is `approved` for that task, and the
    recipient is read only from `tasks.recipient_email`, which the user typed. No code
    path takes it from model output.
 
-Every attempt uses the same SMTP `Message-ID` (`<task_id.send_email.approval_id@agentflow>`).
-Two narrow windows remain, documented in `sender.py`: the process dying after the SMTP
-server accepted the message but before `done` commits, and a timeout while waiting
-for the server's reply to the message body. A receiver can drop such a copy by its
-Message-ID.
+So the guarantee is **at most once per approval**, with two narrow exceptions,
+documented in `sender.py`, in which a retry can deliver a second copy:
+
+- the process dies after the SMTP server accepted the message but before `done`
+  commits;
+- the connection times out while waiting for the server's reply to the end of the
+  message, so the server may have accepted a message the mailer reports as failed.
+
+Every attempt uses the same SMTP `Message-ID` (`<task_id.send_email.approval_id@agentflow>`),
+so a receiver can drop such a copy.
 
 ## The reconciler
 
@@ -213,7 +257,18 @@ It re-enqueues the job of any task whose job looks lost:
 It needs no lock of its own: the jobs are idempotent (task lock, stale-decision
 check, interrupt ids, the side-effect key), a short Redis claim stops overlapping
 sweeps from enqueuing a task twice, and a message delivered more than 5 times without
-finishing fails its task instead of crashing workers forever. Run exactly one beat.
+finishing fails its task instead of crashing workers forever.
+
+Run exactly one beat. A second one (`docker compose up --scale beat=2`) schedules
+every sweep twice; the Redis claim makes the duplicate harmless, but it is wasted
+work. Beat's healthcheck checks that its schedule file was rewritten in the last six
+minutes, which it does while it ticks.
+
+A job is acknowledged only when it finishes. Redis redelivers an unacknowledged job
+after the visibility timeout, 20 minutes (above the 15-minute job time limit, so a
+running job is never delivered twice). On `docker compose stop`, the worker gives
+running jobs 50 seconds (`worker_soft_shutdown_timeout`), then requeues the unfinished
+ones at once; the container's 60-second stop grace period leaves room for that.
 
 ## Live progress
 
@@ -228,14 +283,15 @@ never loses it. After the task's final event the stream ends, and a reconnect ge
 
 - **Sessions:** email and password, Argon2 hashes. The JWT goes in an `httpOnly`,
   `SameSite=Lax` cookie (`Secure` in production), first-party because the browser
-  only talks to the frontend's origin. Logout revokes the token's id in Redis.
+  only talks to one origin (the edge). Logout revokes the token's id in Redis.
 - **Ownership:** every task, approval and event query filters by the caller. Another
   user's resource answers **404, never 403**, so ids cannot be probed.
 - **Rate limits** (Redis fixed windows): registration 5 per hour per IP; login 20 per
   minute per IP and 5 per minute per email; task creation 10 per minute per user.
   `POST /tasks` also honours an `Idempotency-Key` header for 24 hours.
-- **Request size:** bodies over 64 KiB get 413, whether declared by `Content-Length`
-  or streamed chunked. Prompts are 1 to 4000 characters.
+- **Request size:** bodies over 64 KiB get 413, at the edge for `/api` and in the app,
+  whether declared by `Content-Length` or streamed chunked. Prompts are 1 to 4000
+  characters.
 - **SSRF guard:** `fetch_page` resolves every hop (the URL and up to 3 redirects),
   requires every address to be public (no private, loopback, link-local or reserved
   ranges), connects to the checked address so DNS cannot change between check and
@@ -248,17 +304,34 @@ never loses it. After the task's final event the stream ends, and a reconnect ge
 - **Production settings:** `APP_ENV=production` refuses a weak `JWT_SECRET`. Images
   run as non-root users and contain no `.env` file.
 
-### Rate limits behind proxies
+### The edge and client addresses
 
-Rate limits are per client IP. `TRUSTED_PROXY_COUNT` says how many proxies in front of
-the API append to `X-Forwarded-For`; at 0 the header is ignored, because anyone can
-send it. The Next.js `/api` rewrite neither adds nor appends that header: it forwards
-whatever the client sent, unchanged. So in the Compose stack the count stays 0 and the
-API counts every browser under the frontend container's address, which means the
-per-IP limits are shared by all users. In a real deployment, put a proxy that appends
-`X-Forwarded-For` (nginx, a cloud load balancer) in front of the frontend, make it the
-only way in, and set `TRUSTED_PROXY_COUNT=1` for the `api` service. Next.js passes the
-proxy's header through untouched, so it does not count as a hop.
+Rate limits are per client IP, and `X-Forwarded-For` is a header any client can send.
+`TRUSTED_PROXY_COUNT` tells the API how many proxies in front of it set that header;
+at 0 the header is ignored.
+
+In the Compose stack the nginx `edge` (`docker/edge/nginx.conf`) is the only published
+entry point. It **overwrites** `X-Forwarded-For` with the address that connected to
+it (`$remote_addr`), rather than appending to what the client sent, so a spoofed value
+is discarded. The api runs with `TRUSTED_PROXY_COUNT=1` and therefore counts the real
+client. Two requests with different forged `X-Forwarded-For` values land in the same
+rate-limit bucket. The api and frontend publish no ports, because a caller that
+reached the API without the edge could choose its own address.
+
+The Next.js `/api` rewrite does not add or append `X-Forwarded-For`; it passes on what
+the client sent. That is why `/api` goes from the edge straight to the API, and why
+the rewrite is only for development.
+
+On Docker Desktop every host client reaches the edge from the Docker gateway address,
+so local requests share one bucket. On a Linux host or behind a cloud load balancer,
+the edge sees real addresses. If another proxy sits in front of the edge, make the edge
+trust it (nginx `set_real_ip_from` and `real_ip_header`), so `$remote_addr` is that
+proxy's client.
+
+The edge streams `/api/tasks/{id}/events` unbuffered (no proxy buffering, no cache, no
+gzip, a one-hour read timeout), so an event reaches the browser about 0.1 s after it is
+written. It also honours the API's `X-Accel-Buffering: no`, and it limits `/api`
+request bodies to 64 KiB, matching the app.
 
 ## Tests and evals
 
@@ -277,8 +350,8 @@ npm run build
 
 `backend/tests/test_e2e.py` drives the whole HTTP path with Celery in eager mode:
 register, create a task, wait for `awaiting_approval`, approve, wait for `completed`,
-check that exactly one email went to the task's recipient, and replay the event
-stream from 0.
+check that exactly one email went to the task's recipient, check that a repeated
+decision gets 409 without a second email, and replay the event stream from 0.
 
 Evals (`backend/evals/`) run a fixed dataset of requests through the real agents up
 to the approval gate (no email is ever sent), score each report with an LLM judge,
@@ -296,7 +369,7 @@ Exit status 0 means every row passed and the mean relevance is at least 3.5.
 ```
 docker-compose.yml     the whole stack (plus the backend-dev profile)
 backend/
-  Dockerfile           production image for api, worker and beat
+  Dockerfile           production image for migrate, api, worker and beat
   Dockerfile.dev       Linux shell for development commands
   alembic/             migrations
   src/app/             FastAPI app, Celery worker, LangGraph workflow, tools
@@ -306,6 +379,8 @@ frontend/
   Dockerfile           multi-stage Next.js standalone build
   app/                 pages: /login, /register, /tasks, /tasks/[id], /approvals
   components/          task form, timeline, agent graph, approval panel
+docker/edge/           nginx config for the edge (the stack's entry point)
+docker/backend.env     container defaults for the backend services (Mailpit SMTP)
 docker/postgres/       creates the test database on first start
 docs/design/           design spec (architecture and decisions)
 docs/plans/            implementation plan
