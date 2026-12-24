@@ -26,6 +26,14 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
+EVENT_ANSWER_CHARS = 500
+# The shape of a FastAPI validation error, like the other 422s of this endpoint.
+CHANGES_ON_CLARIFICATION = {
+    "type": "value_error",
+    "loc": ["body", "decision"],
+    "msg": "Changes cannot be requested on a question: answer it, continue or stop the task",
+}
+
 
 @router.get("", response_model=ApprovalPage)
 async def list_approvals(
@@ -84,7 +92,13 @@ async def decide(
     of them wins and the others find nothing left to change. The row lock is FOR NO
     KEY UPDATE, so a worker's event insert (KEY SHARE through its foreign key) is not
     blocked while this transaction waits for the event lock: no deadlock.
+
+    Changes can only be requested on a draft: on a pending clarification that is 422.
+    For a clarification, the feedback of an approval is the user's answer.
     """
+    decidable = [Approval.id == approval_id, Approval.status == ApprovalStatus.PENDING]
+    if body.decision == "changes_requested":
+        decidable.append(Approval.kind != "clarification")
     owned_task = (
         select(Task.id)
         .join(Approval, Approval.task_id == Task.id)
@@ -98,11 +112,7 @@ async def decide(
     )
     approval = await db.scalar(
         update(Approval)
-        .where(
-            Approval.id == approval_id,
-            Approval.status == ApprovalStatus.PENDING,
-            Approval.task_id == owned_task.c.id,
-        )
+        .where(*decidable, Approval.task_id == owned_task.c.id)
         .values(
             status=ApprovalStatus(body.decision),
             feedback=body.feedback,
@@ -113,23 +123,34 @@ async def decide(
         .execution_options(synchronize_session=False)
     )
     if approval is None:
-        visible = await db.scalar(
-            select(Approval.id)
-            .join(Task, Task.id == Approval.task_id)
-            .where(Approval.id == approval_id, Task.user_id == user.id)
-        )
+        found = (
+            await db.execute(
+                select(Approval.kind, Approval.status, Task.status.label("task_status"))
+                .join(Task, Task.id == Approval.task_id)
+                .where(Approval.id == approval_id, Task.user_id == user.id)
+            )
+        ).first()
         await db.rollback()
-        if visible is None:
+        if found is None:
             raise HTTPException(status_code=404, detail="Approval not found")
+        if (
+            body.decision == "changes_requested"
+            and found.kind == "clarification"
+            and found.status == ApprovalStatus.PENDING
+            and found.task_status == TaskStatus.AWAITING_APPROVAL
+        ):
+            raise HTTPException(status_code=422, detail=[CHANGES_ON_CLARIFICATION])
         raise HTTPException(status_code=409, detail="This approval has already been decided")
 
-    await emit_event_async(  # commits the decision too
-        db,
-        approval.task_id,
-        "approval.decided",
-        None,
-        {"approval_id": str(approval.id), "decision": body.decision},
-    )
+    payload = {
+        "approval_id": str(approval.id),
+        "decision": body.decision,
+        "kind": approval.kind,
+    }
+    if approval.kind == "clarification" and body.decision == "approved" and body.feedback:
+        payload["answer"] = body.feedback[:EVENT_ANSWER_CHARS]
+    # Commits the decision too.
+    await emit_event_async(db, approval.task_id, "approval.decided", None, payload)
     await _enqueue_resume(approval, db)
     return approval
 

@@ -1,7 +1,7 @@
 """Long-term memory: what a user's past tasks found, searchable by meaning.
 
 Memory is best-effort. If embedding or the database fails, `add` logs and returns
-and `search` returns [], so a task never fails because of memory.
+False, and `search` returns [], so a task never fails because of memory.
 """
 
 import hashlib
@@ -54,7 +54,9 @@ class Embedder(Protocol):
 
 
 class MemoryStore(Protocol):
-    def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> None: ...
+    def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> bool:
+        """Store a memory; returns whether it was stored."""
+        ...
 
     def search(self, user_id: uuid.UUID, query: str, k: int = 3) -> list[str]: ...
 
@@ -146,10 +148,10 @@ class PgVectorMemoryStore:
         self.embedder = embedder
         self._iterative_scan: bool | None = None
 
-    def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> None:
+    def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> bool:
         content = content.strip()
         if not content:
-            return
+            return False
         try:
             [embedding] = self.embedder.embed([content], purpose="document")
             with sync_session() as session:
@@ -157,10 +159,12 @@ class PgVectorMemoryStore:
                     Memory(user_id=user_id, task_id=task_id, content=content, embedding=embedding)
                 )
                 session.commit()
+            return True
         except SoftTimeLimitExceeded:
             raise  # the job's time limit: let the segment stop
         except Exception:
             logger.warning("could not save memory", exc_info=True)
+            return False
 
     def has_task(self, task_id: uuid.UUID) -> bool:
         try:

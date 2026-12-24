@@ -1,8 +1,9 @@
 """Run the dataset through the agents, judge the reports and record what they cost.
 
 Each row runs the real graph up to the approval gate on an in-memory checkpointer
-and is never resumed, so no email is sent. Long-term memory is switched off, so a
-run does not depend on the runs before it.
+and is never resumed from there, so no email is sent. A clarifying question from the
+planner is passed over: the agents continue with their assumptions. Long-term memory is
+switched off, so a run does not depend on the runs before it.
 
     uv run python -m evals.run --out evals/results/<timestamp>.json
 
@@ -24,6 +25,7 @@ from pathlib import Path
 from statistics import fmean
 
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 from pydantic import BaseModel, Field, ValidationError, computed_field
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -113,8 +115,8 @@ class Report(BaseModel):
 
 
 class NoMemory:
-    def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> None:
-        pass
+    def add(self, user_id: uuid.UUID, task_id: uuid.UUID, content: str) -> bool:
+        return False
 
     def search(self, user_id: uuid.UUID, query: str, k: int = 3) -> list[str]:
         return []
@@ -204,8 +206,11 @@ def evaluate_row(row: Row, llm: LLM, user_id: uuid.UUID) -> RowResult:
 
     started = time.monotonic()
     try:
-        # Stops at the approval gate. Never resumed, so the sender never runs.
+        # Stops at the approval gate. Never resumed from there, so the sender never runs.
         graph.invoke(state, config)
+        interrupts = graph.get_state(config).interrupts
+        if interrupts and interrupts[0].value["kind"] == "clarification":
+            graph.invoke(Command(resume={"status": "approved", "feedback": None}), config)
     except Exception as error:
         logger.warning("eval row %s failed", row.id, exc_info=True)
         result.error = describe(error)

@@ -168,6 +168,7 @@ def test_first_run_pauses_at_the_approval_and_returns(db, task, llm, outbox):
         "email_subject": "Agent frameworks 1",
         "email_body": "Here is the comparison (1).",
         "report": "# Report 1",
+        "concerns": [],
     }
     types = event_types(db, task)
     assert types[0] == "task.started"

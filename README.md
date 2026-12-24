@@ -24,7 +24,7 @@ Redis, PostgreSQL 17 with pgvector, Groq or Gemini (LLM), Tavily (web search), G
 1. The browser loads pages through the nginx edge, which proxies them to Next.js.
 2. The browser sends `POST /api/tasks`. The edge removes `/api`, sets `X-Forwarded-For` and passes it to FastAPI.
 3. FastAPI saves the task and a `task.created` event in PostgreSQL, enqueues `run_task(task_id)` in Redis, and answers `202 Accepted` at once.
-4. A Celery worker takes the job and runs the graph: planner → researcher ⇄ reviewer → executor. State is checkpointed in PostgreSQL after every step.
+4. A Celery worker takes the job and runs the graph: planner → researcher ⇄ reviewer → executor. State is checkpointed in PostgreSQL after every step. If the planner cannot do useful work without an answer, the graph first pauses with a question for the user, the same way as in step 5.
 5. At `approval_gate` the graph interrupts. The worker writes an approval row, sets the status to `awaiting_approval`, and the job returns. No worker is held while waiting.
 6. The browser follows progress on `GET /api/tasks/{id}/events` (SSE, unbuffered, replayed from the events table).
 7. The human decides with `POST /api/approvals/{id}/decision`. The first decision wins; later ones get 409.
@@ -33,19 +33,26 @@ Redis, PostgreSQL 17 with pgvector, Groq or Gemini (LLM), Tavily (web search), G
 The workflow graph (fixed in code, displayed by the UI):
 
 ```
-planner → researcher → reviewer ──approve──→ executor → approval_gate → sender → finalize
-              ↑           │                     ↑            │
-              └──revise───┘ (max 2)             └─changes────┤ (max 3)
-                                                             └─reject→ finalize
+planner → clarify_gate → researcher → reviewer ──approve──→ executor → approval_gate → sender → finalize
+   ↑           │             ↑           │                     ↑            │
+   └──answer───┤ (max 1)     └──revise───┘ (max 2)             └─changes────┤ (max 3)
+               └─reject→ finalize                                           └─reject→ finalize
 ```
 
-- **planner** recalls similar past work from memory (pgvector) and writes a step list.
+- **planner** recalls similar past work from memory (pgvector) and writes a step list
+  with the assumptions it made.
+- **clarify_gate** does nothing unless the planner asked a question, which it does only
+  when the request is too unclear to research. The user can answer (the planner plans
+  again with the answer), continue with the assumptions, or stop the task. There is at
+  most one question per task, and answering it never allows an email to be sent.
 - **researcher** calls `web_search` and `fetch_page`, at most 6 tool calls per pass.
 - **reviewer** approves or asks for a revision; after 2 revisions the graph moves on
   and records that it did.
 - **executor** writes the report and the email draft. It has no side effects.
 - **approval_gate** pauses for the human: approve, reject, or request changes
-  (at most 3 change requests; the executor redrafts with the feedback).
+  (at most 3 change requests; the executor redrafts with the feedback). Next to the draft
+  it shows the agents' concerns: a review that did not pass or had low confidence, failed
+  searches, and questions the research could not settle.
 - **sender** is the only node with a side effect: it sends the email.
 - **finalize** stores the result and a memory of the task.
 
@@ -240,7 +247,8 @@ pause or the end.
 2. `run_task` runs the graph until the `approval_gate` node calls `interrupt()`. The
    job then writes a `pending` approval row holding the draft, sets the task to
    `awaiting_approval`, emits `approval.requested` **and returns**. The worker is free;
-   the paused state lives only in Postgres.
+   the paused state lives only in Postgres. A question from the planner pauses at
+   `clarify_gate` in the same way, with an approval row of kind `clarification`.
 3. `POST /approvals/{id}/decision` updates the approval in one statement that locks
    the task row and changes the approval only while it is `pending` and the task is
    still `awaiting_approval`. The first decision wins; later ones get 409. A decision
@@ -282,7 +290,8 @@ The sender node goes through `run_side_effect` (`backend/src/app/workflow/sender
    finds the row `failed`, not `done`, and sends again. A permanent refusal (an SMTP
    5xx reply, such as an unknown recipient or bad credentials) is not retried: the task
    fails with a readable message.
-5. The sender only runs for an approval that is `approved` for that task, and the
+5. The sender only runs for a `send_email` approval that is `approved` for that task
+   (an answered question is a different kind and is refused), and the
    recipient is read only from `tasks.recipient_email`, which the user typed. No code
    path takes it from model output.
 
