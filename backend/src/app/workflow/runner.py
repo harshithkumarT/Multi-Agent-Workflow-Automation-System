@@ -38,6 +38,7 @@ from app.llm import LLMOutputError
 from app.logging import bind
 from app.mailer import MailError, MailRejected
 from app.models import Approval, ApprovalStatus, Task, TaskStatus
+from app.redis_client import get_sync_redis
 from app.workflow.graph import build_graph
 from app.workflow.nodes import ResearchFailed
 from app.workflow.sender import ApprovalMissing
@@ -217,7 +218,25 @@ def _run_segment(task_id: uuid.UUID, resume: dict | None) -> str:
         task = _start(task_id, resume)
         if isinstance(task, str):
             return task
+        _forget_reconciles(task_id)
         return _run_graph(task, resume)
+
+
+def reconcile_count_key(task_id: uuid.UUID) -> str:
+    """Redis key counting the reconciler's re-enqueues of the task (see app.worker)."""
+    return f"reconcile-count:{task_id}"
+
+
+def _forget_reconciles(task_id: uuid.UUID) -> None:
+    """A segment has started: the task is making progress, so its reconcile count restarts.
+
+    Only a task that keeps getting stuck without ever starting a segment reaches the cap;
+    one that merely waited in a long queue does not. A Redis error is logged, not raised.
+    """
+    try:
+        get_sync_redis().delete(reconcile_count_key(task_id))
+    except redis.exceptions.RedisError:
+        logger.warning("could not reset the reconcile count of task %s", task_id, exc_info=True)
 
 
 def _while_locked(task_id: uuid.UUID, resume: dict | None) -> str:
@@ -259,7 +278,9 @@ def _lock_miss_verdict(task_id: uuid.UUID, resume: dict | None) -> tuple[str, bo
 def _start(task_id: uuid.UUID, resume: dict | None) -> Task | str:
     """Mark the task `running`; or return the status to report if there is nothing to run."""
     with sync_session() as session:
-        task = session.scalar(select(Task).where(Task.id == task_id).with_for_update())
+        task = session.scalar(
+            select(Task).where(Task.id == task_id).with_for_update(key_share=True)
+        )
         if task is None:
             logger.warning("task %s does not exist", task_id)
             return NOT_FOUND
