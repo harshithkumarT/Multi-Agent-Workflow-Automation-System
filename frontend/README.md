@@ -1,13 +1,14 @@
 # AgentFlow frontend
 
-Next.js 16 app for AgentFlow. It covers login, the task list, new tasks, a live task view with the agent graph and timeline, and the approval inbox. The root [README](../README.md) describes the whole system.
+Next.js 16 app for AgentFlow. It covers login, the task list, new tasks, a live task view with the agent graph and the run trace, and the approval inbox. When the agents hand off to you, the task page shows either their question to answer or the email to approve; the inbox lists both. The root [README](../README.md) describes the whole system.
 
 ## Layout
 
 ```
 app/          routes: /login, /register, /tasks, /tasks/[id], /approvals
-components/   task form, timeline, agent graph, approval panel, nav, status badge
-lib/          api.ts (typed API client), types.ts (API types), useTaskEvents.ts (live event stream)
+components/   task form, run trace (TaskTimeline), agent graph, approval and clarification panels, nav, status badge
+lib/          api.ts (typed API client), types.ts (API types), useTaskEvents.ts (live event stream),
+              trace.ts (event log to trace steps)
 proxy.ts      redirects visitors without a session cookie to /login
 ```
 
@@ -22,6 +23,7 @@ cp .env.local.example .env.local   # set API_URL if the API is not on :8000
 npm install
 npm run dev                        # http://localhost:3000
 npm run lint
+npm test                           # the trace logic, on Node's own test runner
 npm run build
 ```
 

@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import AgentGraph from "@/components/AgentGraph";
-import ApprovalPanel, { type DecidedInfo } from "@/components/ApprovalPanel";
+import ApprovalPanel from "@/components/ApprovalPanel";
+import ClarificationPanel from "@/components/ClarificationPanel";
 import Markdown from "@/components/Markdown";
 import { Empty, ErrorNotice, Loading } from "@/components/Notice";
 import RelativeTime from "@/components/RelativeTime";
@@ -11,6 +12,8 @@ import StatusBadge from "@/components/StatusBadge";
 import TaskTimeline from "@/components/TaskTimeline";
 import { api, ApiError, errorMessage, notifyApprovalsChanged } from "@/lib/api";
 import { excerpt, formatCost, formatCount } from "@/lib/format";
+import { str, webUrl } from "@/lib/payload";
+import type { DecidedInfo } from "@/lib/useDecision";
 import { useTaskEvents } from "@/lib/useTaskEvents";
 import { ACTIVE_TASK_STATUSES, type TaskDetail, type TaskEvent } from "@/lib/types";
 
@@ -37,6 +40,12 @@ const POLL_MS = 10_000;
 
 function decidedText(info?: DecidedInfo): string | null {
   if (info?.alreadyDecided) return "This was already decided. The page shows the current state.";
+  if (info?.kind === "clarification") {
+    if (info.decision === "rejected") return "Task stopped. No email will be sent.";
+    return info.answered
+      ? "Answer sent. The agents are planning again with it."
+      : "The agents are continuing without an answer.";
+  }
   switch (info?.decision) {
     case "approved":
       return "Approved. The email is being sent.";
@@ -58,16 +67,6 @@ function lastIdOf(events: TaskEvent[], types: Set<string>): number {
   return 0;
 }
 
-/** Links only for web URLs; anything else (javascript:, data:) is shown as text. */
-function isWebUrl(value: string): boolean {
-  try {
-    const { protocol } = new URL(value);
-    return protocol === "http:" || protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 interface PageNotice {
   text: string;
   /** decision: about the approval `approvalId`; conflict: a 409 on it; cancel: the task. */
@@ -86,9 +85,6 @@ function noticeIsStale(notice: PageNotice, task: TaskDetail): boolean {
   if (pending && pending.id !== notice.approvalId) return true;
   return notice.kind === "decision" && !ACTIVE_TASK_STATUSES.includes(task.status);
 }
-
-const asText = (value: unknown): string | null =>
-  typeof value === "string" && value !== "" ? value : null;
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -230,8 +226,8 @@ export default function TaskView({ id }: { id: string }) {
   }
 
   const active = ACTIVE_TASK_STATUSES.includes(task.status);
-  const report = asText(task.result?.report);
-  const emailSubject = asText(task.result?.email_subject);
+  const report = str(task.result?.report);
+  const emailSubject = str(task.result?.email_subject);
   const sources = Array.isArray(task.result?.sources)
     ? task.result.sources.filter((source): source is string => typeof source === "string")
     : [];
@@ -267,7 +263,10 @@ export default function TaskView({ id }: { id: string }) {
 
         <div className="mt-5 flex min-h-10 flex-wrap items-center gap-x-4 gap-y-2">
           <div role="status" aria-live="polite">
-            <StatusBadge status={task.status} />
+            <StatusBadge
+              status={task.status}
+              needsAnswer={task.pending_approval?.kind === "clarification"}
+            />
           </div>
           {active && (
             <span className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
@@ -358,7 +357,14 @@ export default function TaskView({ id }: { id: string }) {
         </div>
       )}
 
-      {task.pending_approval && (
+      {task.pending_approval?.kind === "clarification" && (
+        <ClarificationPanel
+          key={task.pending_approval.id}
+          approval={task.pending_approval}
+          onDecided={onDecided}
+        />
+      )}
+      {task.pending_approval && task.pending_approval.kind !== "clarification" && (
         <ApprovalPanel
           key={task.pending_approval.id}
           approval={task.pending_approval}
@@ -387,7 +393,7 @@ export default function TaskView({ id }: { id: string }) {
               <ul className="mt-2 space-y-1.5">
                 {sources.map((source) => (
                   <li key={source} className="break-all">
-                    {isWebUrl(source) ? (
+                    {webUrl(source) ? (
                       <a
                         href={source}
                         target="_blank"
@@ -407,7 +413,7 @@ export default function TaskView({ id }: { id: string }) {
         </Section>
       )}
 
-      <Section title="Timeline">
+      <Section title="Trace">
         <TaskTimeline events={events} />
       </Section>
     </div>

@@ -15,10 +15,15 @@ import { AGENT_LABELS } from "@/lib/format";
 import type { TaskEvent } from "@/lib/types";
 
 // The graph as built in backend/src/app/workflow/graph.py:
-//   planner -> researcher -> reviewer -(approve)-> executor -> approval_gate -> sender -> finalize
-//                 ^------(revise)------'              ^-----(changes)-----'  '-(reject)-> finalize
+//   planner -> clarify_gate -> researcher -> reviewer -> executor -> approval_gate -> sender -> finalize
+// and back or ahead:
+//   clarify_gate -(answer)-> planner, clarify_gate -(stop)-> finalize
+//   reviewer -(revise)-> researcher
+//   approval_gate -(changes)-> executor, approval_gate -(reject)-> finalize
+// clarify_gate stops for the human only when the planner asked something.
 export const AGENT_NODES = [
   "planner",
+  "clarify_gate",
   "researcher",
   "reviewer",
   "executor",
@@ -28,13 +33,14 @@ export const AGENT_NODES = [
 ] as const;
 export type AgentNodeId = (typeof AGENT_NODES)[number];
 
-export type NodeState = "idle" | "active" | "done" | "waiting" | "failed";
+export type NodeState = "idle" | "skipped" | "active" | "done" | "waiting" | "failed";
 
 const STATE_TEXT: Record<NodeState, string> = {
   idle: "Not started",
+  skipped: "Not needed",
   active: "Running",
   done: "Done",
-  waiting: "Waiting for approval",
+  waiting: "Waiting for you",
   failed: "Failed",
 };
 
@@ -48,6 +54,7 @@ const NODE_TEXT: Record<NodeState, string> = {
 
 const STATE_CLASS: Record<NodeState, string> = {
   idle: "border-line bg-canvas text-muted",
+  skipped: "border-line bg-canvas text-muted",
   active: "node-active border-accent bg-accent text-on-accent",
   done: "border-control bg-canvas text-ink",
   waiting: "border-accent bg-canvas text-ink ring-1 ring-accent",
@@ -55,7 +62,7 @@ const STATE_CLASS: Record<NodeState, string> = {
 };
 
 // Handles: left/right for the forward path, bottom for the two loops back, top for
-// the reject edge that skips the sender.
+// the reject and stop edges that go straight to the end.
 type Port = "in" | "out" | "loop-in" | "loop-out" | "skip-in" | "skip-out";
 
 interface EdgeSpec {
@@ -64,10 +71,15 @@ interface EdgeSpec {
   label?: string;
   sourceHandle: Port;
   targetHandle: Port;
+  /** How far above the nodes a "skip" edge runs, so that two of them stay apart. */
+  offset?: number;
 }
 
 const EDGE_SPECS: EdgeSpec[] = [
-  { source: "planner", target: "researcher", sourceHandle: "out", targetHandle: "in" },
+  { source: "planner", target: "clarify_gate", sourceHandle: "out", targetHandle: "in" },
+  { source: "clarify_gate", target: "planner", label: "answer", sourceHandle: "loop-out", targetHandle: "loop-in" },
+  { source: "clarify_gate", target: "researcher", sourceHandle: "out", targetHandle: "in" },
+  { source: "clarify_gate", target: "finalize", label: "stop", sourceHandle: "skip-out", targetHandle: "skip-in", offset: 40 },
   { source: "researcher", target: "reviewer", sourceHandle: "out", targetHandle: "in" },
   { source: "reviewer", target: "researcher", label: "revise", sourceHandle: "loop-out", targetHandle: "loop-in" },
   { source: "reviewer", target: "executor", sourceHandle: "out", targetHandle: "in" },
@@ -97,6 +109,12 @@ export function deriveGraphState(events: TaskEvent[]): GraphState {
   const traversed = new Set<string>();
   let lastEdge: string | null = null;
   let previous: AgentNodeId | null = null;
+  // The gate that asked last, for decisions that do not say which kind they answer.
+  let gate: AgentNodeId = "approval_gate";
+  const gateOf = (event: TaskEvent): AgentNodeId => {
+    if (event.payload.kind === "clarification" || event.agent === "clarify_gate") return "clarify_gate";
+    return event.payload.kind === "send_email" ? "approval_gate" : gate;
+  };
 
   const visit = (node: AgentNodeId) => {
     // A replayed or redelivered start repeats the node; it is not a new step.
@@ -120,6 +138,12 @@ export function deriveGraphState(events: TaskEvent[]): GraphState {
     switch (event.type) {
       case "agent.started":
         if (isAgentNode(event.agent)) {
+          // The planner always hands over through the question gate, which logs nothing
+          // when there is no question.
+          if (event.agent === "researcher" && previous === "planner") {
+            if (nodes.clarify_gate === "idle") nodes.clarify_gate = "skipped";
+            visit("clarify_gate");
+          }
           nodes[event.agent] = "active";
           visit(event.agent);
         }
@@ -128,12 +152,18 @@ export function deriveGraphState(events: TaskEvent[]): GraphState {
         if (isAgentNode(event.agent)) nodes[event.agent] = "done";
         break;
       case "approval.requested":
+        // Older events may not name a kind; only the send approval existed then.
+        gate = event.payload.kind === "clarification" ? "clarify_gate" : "approval_gate";
+        nodes[gate] = "waiting";
+        visit(gate);
+        break;
       case "approval.reopened":
-        nodes.approval_gate = "waiting";
-        visit("approval_gate");
+        gate = gateOf(event);
+        nodes[gate] = "waiting";
+        visit(gate);
         break;
       case "approval.decided":
-        nodes.approval_gate = "done";
+        nodes[gateOf(event)] = "done";
         break;
       case "task.failed":
         settleActive("failed");
@@ -157,7 +187,7 @@ const hiddenHandle = { opacity: 0, pointerEvents: "none" as const };
 
 function AgentNode({ data }: NodeProps<AgentFlowNode>) {
   return (
-    <div className={`w-28 rounded-lg border px-2 py-2.5 text-center leading-snug ${STATE_CLASS[data.state]}`}>
+    <div className={`w-24 rounded-lg border px-1 py-2.5 text-center leading-snug ${STATE_CLASS[data.state]}`}>
       <Handle id="in" type="target" position={Position.Left} isConnectable={false} style={hiddenHandle} />
       <Handle id="out" type="source" position={Position.Right} isConnectable={false} style={hiddenHandle} />
       <Handle id="loop-in" type="target" position={Position.Bottom} isConnectable={false} style={{ ...hiddenHandle, left: "30%" }} />
@@ -171,7 +201,7 @@ function AgentNode({ data }: NodeProps<AgentFlowNode>) {
 }
 
 const NODE_TYPES = { agent: AgentNode };
-const COLUMN = 140;
+const COLUMN = 124;
 
 export default function AgentGraph({ events }: { events: TaskEvent[] }) {
   const graph = useMemo(() => deriveGraphState(events), [events]);
@@ -204,6 +234,7 @@ export default function AgentGraph({ events }: { events: TaskEvent[] }) {
           sourceHandle: spec.sourceHandle,
           targetHandle: spec.targetHandle,
           type: spec.sourceHandle === "out" ? "default" : "smoothstep",
+          ...(spec.offset ? { pathOptions: { offset: spec.offset } } : {}),
           label: spec.label,
           animated: current,
           focusable: false,

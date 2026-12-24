@@ -6,11 +6,29 @@ import { Empty, ErrorNotice, Loading } from "@/components/Notice";
 import RelativeTime from "@/components/RelativeTime";
 import { api, errorMessage } from "@/lib/api";
 import { excerpt } from "@/lib/format";
+import { str } from "@/lib/payload";
 import type { ApprovalItem } from "@/lib/types";
 
-// Model-written: shown only if it is really text.
-function subjectOf(item: ApprovalItem): string {
-  return typeof item.payload.email_subject === "string" ? item.payload.email_subject : "";
+// The headline is model-written: shown only if it is really text.
+function describe(item: ApprovalItem) {
+  if (item.kind === "clarification") {
+    const question = str(item.payload.question);
+    return {
+      label: "Question from the agents",
+      headline: question ?? "(question not recorded)",
+      verb: "asked",
+      action: "Answer",
+      actionFor: ` the question “${excerpt(question ?? "untitled")}”`,
+    };
+  }
+  const subject = str(item.payload.email_subject);
+  return {
+    label: "Email to approve",
+    headline: subject ?? "(no subject)",
+    verb: "drafted",
+    action: "Review",
+    actionFor: ` the draft “${subject ?? "untitled"}”`,
+  };
 }
 
 export default function ApprovalsPage() {
@@ -68,34 +86,45 @@ export default function ApprovalsPage() {
         <ErrorNotice error={error} onRetry={() => setAttempt((n) => n + 1)} />
       )}
       {items !== null && items.length === 0 && (
-        <Empty title="Nothing to approve">Finished drafts appear here for your review.</Empty>
+        <Empty title="Nothing needs you">
+          Finished drafts and questions from the agents appear here.
+        </Empty>
       )}
       {items !== null && items.length > 0 && (
         <>
           <ul className="border-y border-line [&>li+li]:border-t [&>li+li]:border-line">
-            {items.map((item) => (
-              <li
-                key={item.id}
-                className="flex flex-col gap-3 py-5 sm:flex-row sm:items-center sm:gap-6"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="font-medium break-words">{subjectOf(item) || "(no subject)"}</p>
-                  <p className="mt-0.5 truncate text-[0.9375rem] text-muted">
-                    <span className="sr-only">Task: </span>
-                    {excerpt(item.task_prompt, 160)}
-                  </p>
-                  <p className="mt-0.5 text-sm break-words text-muted">
-                    To {item.recipient_email}, drafted <RelativeTime iso={item.created_at} />
-                  </p>
-                </div>
-                <Link
-                  href={`/tasks/${item.task_id}`}
-                  className="btn btn-secondary shrink-0 self-start sm:self-center"
+            {items.map((item) => {
+              const { label, headline, verb, action, actionFor } = describe(item);
+              return (
+                <li
+                  key={item.id}
+                  className="flex flex-col gap-3 py-5 sm:flex-row sm:items-center sm:gap-6"
                 >
-                  Review<span className="sr-only"> the draft “{subjectOf(item) || "untitled"}”</span>
-                </Link>
-              </li>
-            ))}
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={`text-sm ${item.kind === "clarification" ? "text-accent" : "text-muted"}`}
+                    >
+                      {label}
+                    </p>
+                    <p className="font-medium break-words">{headline}</p>
+                    <p className="mt-0.5 truncate text-[0.9375rem] text-muted">
+                      <span className="sr-only">Task: </span>
+                      {excerpt(item.task_prompt, 160)}
+                    </p>
+                    <p className="mt-0.5 text-sm break-words text-muted">
+                      To {item.recipient_email}, {verb} <RelativeTime iso={item.created_at} />
+                    </p>
+                  </div>
+                  <Link
+                    href={`/tasks/${item.task_id}`}
+                    className="btn btn-secondary shrink-0 self-start sm:self-center"
+                  >
+                    {action}
+                    <span className="sr-only">{actionFor}</span>
+                  </Link>
+                </li>
+              );
+            })}
           </ul>
           {cursor && (
             <div className="mt-4 flex items-center gap-4">
