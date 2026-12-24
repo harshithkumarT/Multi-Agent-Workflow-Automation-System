@@ -24,6 +24,7 @@ class TokenClaims(NamedTuple):
     user_id: UUID
     jti: str
     expires_at: datetime
+    issued_at: datetime
 
 
 def hash_password(pw: str) -> str:
@@ -43,10 +44,18 @@ def dummy_password_hash() -> str:
     return hash_password("no account has this password")
 
 
-def create_token(user_id: UUID) -> str:
+def create_token(user_id: UUID, issued_at: datetime | None = None) -> str:
+    """`issued_at` (default: now) must not be before the user's last password change."""
     settings = get_settings()
-    expires = datetime.now(UTC) + timedelta(minutes=settings.jwt_ttl_minutes)
-    claims = {"sub": str(user_id), "jti": str(uuid4()), "exp": expires}
+    now = datetime.now(UTC)
+    claims = {
+        "sub": str(user_id),
+        "jti": str(uuid4()),
+        "exp": now + timedelta(minutes=settings.jwt_ttl_minutes),
+        # A float keeps the microseconds, which PyJWT drops from a datetime: a session
+        # and a password change in the same second can then still be told apart.
+        "iat": (issued_at or now).timestamp(),
+    }
     return jwt.encode(claims, settings.jwt_secret, algorithm=JWT_ALGORITHM)
 
 
@@ -61,12 +70,15 @@ def decode_claims(token: str) -> TokenClaims:
             token,
             get_settings().jwt_secret,
             algorithms=[JWT_ALGORITHM],
-            options={"require": ["sub", "jti", "exp"]},
+            # Not checked against this host's clock, which may be behind the issuer's.
+            options={"require": ["sub", "jti", "exp"], "verify_iat": False},
         )
         return TokenClaims(
             user_id=UUID(claims["sub"]),
             jti=claims["jti"],
             expires_at=datetime.fromtimestamp(claims["exp"], UTC),
+            # Tokens from before this claim existed count as older than any change.
+            issued_at=datetime.fromtimestamp(claims.get("iat", 0), UTC),
         )
     except (jwt.InvalidTokenError, ValueError) as error:
         raise InvalidToken(str(error)) from error

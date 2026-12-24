@@ -27,7 +27,15 @@ from app.config import get_settings
 from app.db import get_async_engine, get_sync_engine, sync_session
 from app.llm import LLM_NOT_CONFIGURED_MESSAGE, gemini_error_details, llm_configured
 from app.logging import configure_logging
-from app.models import Approval, ApprovalStatus, Task, TaskStatus
+from app.mailer import MailRejected, send_email
+from app.models import Approval, ApprovalStatus, Task, TaskStatus, User
+from app.passwords import (
+    CHANGED_BODY,
+    CHANGED_SUBJECT,
+    RESET_SUBJECT,
+    create_reset_token,
+    reset_body,
+)
 from app.redis_client import get_sync_redis
 from app.workflow.runner import (
     RETRYABLE_ERRORS,
@@ -231,6 +239,63 @@ def resume_task(
     return _attempt(self, task_uuid, busy_retries, poisoned, segment)
 
 
+def _send_account_mail(job: Job, *, to: str, subject: str, body: str) -> None:
+    """Send one account email, retrying `job` on a temporary failure.
+
+    Nothing here may log the body: it can hold a reset link.
+    """
+    message_id = f"<{job.request.id}.{job.request.retries}@agentflow>"
+    try:
+        send_email(to=to, subject=subject, body=body, message_id=message_id)
+    except MailRejected:
+        logger.warning("the mail server refused an account email (%s)", job.name, exc_info=True)
+
+
+def _retry_account_mail(job: Job, error: BaseException) -> Exception:
+    """The Retry to raise; raises `error` itself once the retries are used up."""
+    countdown = get_exponential_backoff_interval(
+        factor=RETRY_BACKOFF_FACTOR_SECONDS,
+        retries=job.request.retries,
+        maximum=RETRY_BACKOFF_MAX_SECONDS,
+        full_jitter=True,
+    )
+    return job.retry(exc=error, countdown=countdown)
+
+
+ACCOUNT_MAIL_OPTIONS = {"bind": True, "max_retries": MAX_RETRIES, "ignore_result": True}
+
+
+@celery_app.task(name="agentflow.send_password_reset", **ACCOUNT_MAIL_OPTIONS)
+def send_password_reset(self: Job, email: str) -> None:
+    """Email a reset link if the address has an account.
+
+    The account is looked up and the token created here, so the request does the same
+    work for every address and the token never enters the queue. A retry makes a new
+    token, which replaces the one that was not delivered.
+    """
+    try:
+        with sync_session() as session:
+            token = create_reset_token(session, email)
+            session.commit()
+        if token is not None:
+            _send_account_mail(self, to=email, subject=RESET_SUBJECT, body=reset_body(token))
+    except RETRYABLE_ERRORS as error:
+        raise _retry_account_mail(self, error) from error
+
+
+@celery_app.task(name="agentflow.send_password_changed", **ACCOUNT_MAIL_OPTIONS)
+def send_password_changed(self: Job, user_id: str) -> None:
+    """Tell the account's owner that its password changed."""
+    try:
+        with sync_session() as session:
+            email = session.scalar(select(User.email).where(User.id == uuid.UUID(user_id)))
+            session.commit()
+        if email is not None:
+            _send_account_mail(self, to=email, subject=CHANGED_SUBJECT, body=CHANGED_BODY)
+    except RETRYABLE_ERRORS as error:
+        raise _retry_account_mail(self, error) from error
+
+
 def _stuck_tasks() -> list:
     """Unfinished tasks whose job looks lost, each with its newest approval if any."""
     newest = (
@@ -357,9 +422,15 @@ def _prepare_database(**_: object) -> None:
 
 
 @worker_init.connect
-def _warn_without_llm_key(**_: object) -> None:
+def _warn_about_llm_settings(**_: object) -> None:
+    settings = get_settings()
     if not llm_configured():
         logger.warning("%s Until then every task fails.", LLM_NOT_CONFIGURED_MESSAGE)
+    elif settings.llm_provider == "auto" and settings.groq_api_key and settings.gemini_api_key:
+        logger.warning(
+            "Both LLM keys are set, so LLM_PROVIDER=auto uses Groq, whose free tier is too "
+            "small for research tasks; see 'Choosing the LLM provider' in README.md"
+        )
 
 
 @worker_process_init.connect

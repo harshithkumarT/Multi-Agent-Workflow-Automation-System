@@ -47,10 +47,14 @@ The agents run on Groq or Gemini (`src/app/llm.py`). `LLM_PROVIDER=auto` uses Gr
 `GROQ_API_KEY` is set, otherwise Gemini when `GEMINI_API_KEY` is set; `groq` or `gemini`
 forces one. `GROQ_MODEL` and `GEMINI_MODEL` pick the models. A model missing from
 `PRICES_PER_MTOK` works, but its cost is recorded as 0 with a warning.
+`LLM_CONTEXT_CHAR_BUDGET` and `TOOL_RESULT_MAX_CHARS` bound the researcher's requests; see
+"Choosing the LLM provider" in the root README for free-tier values.
 
 Mail goes to Mailpit unless `SMTP_*` are set. For a real provider set `SMTP_HOST`,
 `SMTP_PORT` and `SMTP_FROM`; `SMTP_STARTTLS=true` upgrades the connection with a
 verifying TLS context, and `SMTP_USERNAME`/`SMTP_PASSWORD` log in (`src/app/mailer.py`).
+Password reset emails (`src/app/passwords.py`) link to `PUBLIC_APP_URL`, which must be an
+http(s) address.
 
 ## Production image
 

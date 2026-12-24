@@ -42,6 +42,8 @@ async def get_current_user(
     user = await db.get(User, claims.user_id)
     if user is None:
         raise unauthenticated
+    if user.password_changed_at is not None and claims.issued_at < user.password_changed_at:
+        raise unauthenticated
     # Ends the read transaction, so long-lived responses (event streams) do not
     # keep a pooled connection checked out.
     await db.commit()

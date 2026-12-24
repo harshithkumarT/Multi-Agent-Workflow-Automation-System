@@ -15,6 +15,7 @@ from pydantic import (
     ValidationInfo,
     field_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from app.models import ApprovalStatus, TaskStatus
 
@@ -29,15 +30,45 @@ MAX_FEEDBACK_LENGTH = 2000
 Email = Annotated[EmailStr, AfterValidator(str.lower)]
 
 
+NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)]
+
+
 class RegisterRequest(BaseModel):
     email: Email
-    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
+    password: NewPassword
 
 
 class LoginRequest(BaseModel):
     email: Email
     # No minimum: a short wrong password is a failed login, not a validation error.
     password: str = Field(max_length=MAX_PASSWORD_LENGTH)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: Email
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str  # any text: a malformed one is an invalid link, not a validation error
+    new_password: NewPassword
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(max_length=MAX_PASSWORD_LENGTH)
+    new_password: NewPassword
+
+    @field_validator("new_password")
+    @classmethod
+    def require_a_different_password(cls, new_password: str, info: ValidationInfo) -> str:
+        if new_password == info.data.get("current_password"):
+            raise PydanticCustomError(
+                "password_unchanged", "The new password must differ from the current one"
+            )
+        return new_password
+
+
+class Detail(BaseModel):
+    detail: str
 
 
 class UserResponse(BaseModel):

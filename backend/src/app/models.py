@@ -138,7 +138,22 @@ class User(Base):
     id: Mapped[uuid.UUID] = uuid_primary_key()
     email: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str]
+    # Sessions issued before this are refused. None: never changed since registering.
+    password_changed_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = created_timestamp()
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[uuid.UUID] = uuid_primary_key()
+    user_id: Mapped[uuid.UUID] = user_reference()
+    token_hash: Mapped[str] = mapped_column(unique=True)  # never the token itself
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = created_timestamp()
+
+    __table_args__ = (Index("ix_password_reset_tokens_user_id", "user_id"),)
 
 
 class Task(Base):

@@ -1,4 +1,4 @@
-"""Outgoing email over SMTP. Only the workflow's sender node calls this."""
+"""Outgoing email over SMTP, for the workflow's sender node and the account mail jobs."""
 
 import logging
 import smtplib

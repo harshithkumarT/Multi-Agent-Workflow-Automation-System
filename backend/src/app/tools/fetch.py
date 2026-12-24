@@ -19,13 +19,13 @@ from dataclasses import dataclass
 
 import httpx
 
+from app.config import get_settings
 from app.tools.errors import ToolError
 from app.tools.sanitize import visible_text
 
 MAX_REDIRECTS = 3
 TIMEOUT_SECONDS = 10
 MAX_BODY_BYTES = 2 * 1024 * 1024
-MAX_TEXT_CHARS = 8000
 ALLOWED_CONTENT_TYPES = frozenset({"text/html", "text/plain"})
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 # Only encodings whose decoded size can be capped while decoding.
@@ -209,7 +209,7 @@ def read_limited(response: httpx.Response, deadline: float) -> bytes:
 
 
 def fetch_page(url: str, *, transport: httpx.BaseTransport | None = None) -> str:
-    """Visible text of a public http(s) page, at most 8000 characters."""
+    """Visible text of a public http(s) page, at most TOOL_RESULT_MAX_CHARS characters."""
     deadline = time.monotonic() + TIMEOUT_SECONDS
     current: str | httpx.URL = url
     with httpx.Client(
@@ -250,5 +250,5 @@ def fetch_page(url: str, *, transport: httpx.BaseTransport | None = None) -> str
             except LookupError:  # unknown charset name
                 decoded = body.decode("utf-8", errors="replace")
             text = visible_text(decoded) if kind == "text/html" else decoded.strip()
-            return text[:MAX_TEXT_CHARS]
+            return text[: get_settings().tool_result_max_chars]
     raise ToolError(f"more than {MAX_REDIRECTS} redirects")

@@ -77,7 +77,8 @@ Requirements: Docker with Compose v2.24 or newer.
    `LLM_PROVIDER` picks who runs the agents: `auto` (the default) uses Groq when
    `GROQ_API_KEY` is set and Gemini otherwise; `groq` or `gemini` forces one. The models
    are `GROQ_MODEL` (default `openai/gpt-oss-120b`) and `GEMINI_MODEL` (default
-   `gemini-3.5-flash-lite`).
+   `gemini-3.5-flash-lite`). On free tiers, set `LLM_PROVIDER=gemini`: see
+   [Choosing the LLM provider](#choosing-the-llm-provider).
 
    The Compose stack runs with `APP_ENV=production`, which refuses to start the
    backend with a JWT secret shorter than 32 characters or the development default.
@@ -172,6 +173,28 @@ pooled connections, plus one per running segment for its task lock and checkpoin
 so the stack can open up to about 70 at peak. Keep that under your plan's connection
 limit (or lower `--concurrency`).
 
+## Choosing the LLM provider
+
+**On free tiers, set `LLM_PROVIDER=gemini` in `backend/.env`.** `auto` prefers Groq when
+both keys are set, and Groq's free tier (about 8,000 tokens per minute) is too small for
+research tasks: the researcher's requests grow with every page it reads. The worker logs
+a warning at startup when `auto` finds both keys.
+
+To run on Groq's free tier anyway, make the requests smaller:
+
+```sh
+LLM_CONTEXT_CHAR_BUDGET=12000
+TOOL_RESULT_MAX_CHARS=2000
+```
+
+- `TOOL_RESULT_MAX_CHARS` (default 8000) is what is kept of each page or search.
+- `LLM_CONTEXT_CHAR_BUDGET` (default 60000) limits all tool results in one request.
+  Beyond it, the oldest results are cut to their first 600 characters.
+
+The limit is per minute, so tasks on that tier still pause for rate limits, and the
+agents see less of each source. A request the provider refuses as too large is not
+retried; the task fails and says so.
+
 ## Local development
 
 All backend commands run from `backend/` with uv. On the original development
@@ -231,6 +254,8 @@ Provider hiccups: a rate limit (429) or server error (5xx) from Groq or Gemini i
 retried like a dropped connection, waiting for the delay the provider asks for (up to
 60 s) or the usual backoff; after 3 retries the task fails with "The AI provider is
 busy". A rejected or missing API key is not retried: the task fails at once and says so.
+A retried research pass reuses the results of identical tool calls the task made in the
+last hour (kept in Redis), so it does not pay for the same search twice.
 
 Safety under redelivery: jobs are acknowledged late (`task_acks_late`, prefetch 1), so
 a crashed worker's job is delivered again. A session-level Postgres advisory lock per
@@ -319,10 +344,19 @@ never loses it. After the task's final event the stream ends, and a reconnect ge
 - **Sessions:** email and password, Argon2 hashes. The JWT goes in an `httpOnly`,
   `SameSite=Lax` cookie (`Secure` in production), first-party because the browser
   only talks to one origin (the edge). Logout revokes the token's id in Redis.
+- **Passwords:** "Forgot password" always answers 202, with the same work for known and
+  unknown addresses, and a Celery job emails the link. Its token is 32 random bytes,
+  works once and expires in 30 minutes; the database stores only its SHA-256, and it
+  never enters the queue or a log. A newer link replaces an older one. A reset or a
+  change ends every session issued before it (the JWT's `iat` against
+  `users.password_changed_at`); a change keeps the current device logged in. Links
+  start with `PUBLIC_APP_URL` (default `http://localhost:8080`).
 - **Ownership:** every task, approval and event query filters by the caller. Another
   user's resource answers **404, never 403**, so ids cannot be probed.
 - **Rate limits** (Redis fixed windows): registration 5 per hour per IP; login 20 per
-  minute per IP and 5 per minute per email; task creation 10 per minute per user.
+  minute per IP and 5 per minute per email; forgotten passwords 3 per hour per email and
+  10 per hour per IP; password changes 5 per 15 minutes per user; task creation 10 per
+  minute per user.
   `POST /tasks` also honours an `Idempotency-Key` header for 24 hours. A user may hold
   at most 5 live event streams at once; a sixth gets 429.
 - **Request size:** bodies over 64 KiB get 413, at the edge for `/api` and in the app,
