@@ -11,6 +11,8 @@ from sqlalchemy import text
 from app.config import get_settings
 from app.db import async_session, dispose_engines
 from app.logging import configure_logging
+from app.ratelimit import close_rate_limiter
+from app.routes import auth
 
 HEALTH_TIMEOUT_SECONDS = 5
 
@@ -39,6 +41,7 @@ async def _status(component: str, check: Awaitable[None]) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
+    await close_rate_limiter()
     await dispose_engines()
 
 
@@ -53,6 +56,8 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    app.include_router(auth.router)
 
     @app.get("/health")
     async def health(response: Response) -> dict[str, str]:
