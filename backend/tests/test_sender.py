@@ -27,7 +27,7 @@ from app.tools.sanitize import wrap_untrusted
 from app.workflow import nodes
 from app.workflow.graph import build_graph
 from app.workflow.nodes import Draft, Plan, Review
-from app.workflow.sender import ApprovalMissing, run_side_effect, sender
+from app.workflow.sender import ApprovalMissing, TaskCancelled, run_side_effect, sender
 from app.workflow.state import new_state
 
 DRAFT = {
@@ -475,3 +475,22 @@ def test_mailer_override_is_used_and_reset():
     assert captured == [
         {"to": "a@example.com", "subject": "s", "body": "b", "message_id": "<m@agentflow>"}
     ]
+
+
+def test_a_side_effect_of_a_cancelled_task_does_not_run(db, task):
+    from sqlalchemy import update
+
+    from app.models import TaskStatus
+
+    db.execute(update(Task).where(Task.id == task.id).values(status=TaskStatus.CANCELLED))
+    db.commit()
+    calls = []
+
+    with pytest.raises(TaskCancelled):
+        run_side_effect(
+            db, task_id=task.id, key="k-cancel", kind="send_email", action=lambda: calls.append(1)
+        )
+
+    assert calls == []
+    [row] = side_effects(db, task)
+    assert row.status == SideEffectStatus.PENDING  # never done, so it can never be skipped past

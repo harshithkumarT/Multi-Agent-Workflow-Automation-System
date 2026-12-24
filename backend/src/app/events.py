@@ -34,6 +34,8 @@ EVENT_TYPES = frozenset(
         "review.verdict",
         "approval.requested",
         "approval.decided",
+        # Compensates an approval.decided whose resume could not be enqueued.
+        "approval.reopened",
         "side_effect.done",
         "task.completed",
         "task.failed",

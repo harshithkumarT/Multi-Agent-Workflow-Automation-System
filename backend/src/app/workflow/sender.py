@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from app.db import sync_session
 from app.events import emit_event
 from app.mailer import send_email
-from app.models import Approval, ApprovalStatus, SideEffect, SideEffectStatus, Task
+from app.models import Approval, ApprovalStatus, SideEffect, SideEffectStatus, Task, TaskStatus
 from app.workflow.state import WorkflowState
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 class ApprovalMissing(Exception):
     """The decision does not match an approved approval of this task."""
+
+
+class TaskCancelled(Exception):
+    """The task was cancelled, so its side effect must not run."""
 
 
 def run_side_effect(
@@ -47,6 +51,10 @@ def run_side_effect(
 
     Commits `session`, including anything the caller left pending in it, before
     running the action and again after recording its outcome.
+
+    Raises TaskCancelled, without running the action, if the task is cancelled. The
+    task's row stays locked until the outcome is recorded, so a cancel either lands
+    first (and nothing runs) or waits for the action to finish.
     """
     session.execute(
         insert(SideEffect)
@@ -64,6 +72,11 @@ def run_side_effect(
     if row.status == SideEffectStatus.DONE:
         session.commit()  # release the lock
         return row.result or {}
+
+    task_status = session.scalar(select(Task.status).where(Task.id == task_id).with_for_update())
+    if task_status == TaskStatus.CANCELLED:
+        session.commit()  # release the locks; the row stays pending and never runs
+        raise TaskCancelled(f"task {task_id} was cancelled; {kind} not run")
 
     try:
         result = action()
@@ -128,7 +141,14 @@ def sender(state: WorkflowState) -> dict:
             send_email(to=recipient, subject=subject, body=body, message_id=message_id)
             return {"to": recipient, "message_id": message_id}
 
-        result = run_side_effect(session, task_id=task_id, key=key, kind="send_email", action=send)
+        try:
+            result = run_side_effect(
+                session, task_id=task_id, key=key, kind="send_email", action=send
+            )
+        except TaskCancelled:
+            emit_event(session, task_id, "agent.completed", "sender", {"skipped": "cancelled"})
+            # finalize sees no send_result; the runner leaves the task cancelled.
+            return {"send_result": None}
         emit_event(session, task_id, "agent.completed", "sender", {"message_id": message_id})
     # The address stays in side_effects; graph state (and its checkpoints) gets none.
     return {"send_result": {"message_id": result["message_id"]}}

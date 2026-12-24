@@ -6,7 +6,7 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 from app.config import get_settings
-from app.models import Base
+from app.models import Base, owned_by_alembic
 
 config = context.config
 
@@ -19,6 +19,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=get_settings().database_url,
         target_metadata=Base.metadata,
+        include_name=owned_by_alembic,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -33,7 +34,11 @@ def run_migrations_online() -> None:
         connect_args={"connect_timeout": 5},
     )
     with engine.connect() as connection:
-        context.configure(connection=connection, target_metadata=Base.metadata)
+        context.configure(
+            connection=connection,
+            target_metadata=Base.metadata,
+            include_name=owned_by_alembic,
+        )
         with context.begin_transaction():
             context.run_migrations()
 
