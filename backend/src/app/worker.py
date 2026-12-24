@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Callable
 from datetime import timedelta
 
+import groq
 from celery import Celery
 from celery import Task as Job
 from celery.signals import setup_logging, worker_init, worker_process_init
@@ -42,6 +43,8 @@ from app.workflow.runner import (
 MAX_RETRIES = 3
 RETRY_BACKOFF_FACTOR_SECONDS = 10
 RETRY_BACKOFF_MAX_SECONDS = 300
+# A provider's Retry-After is honoured up to this; longer waits use the backoff.
+MAX_RETRY_AFTER_SECONDS = 60
 # Enough to outlast the longest segment another job can be running (task_time_limit).
 MAX_BUSY_RETRIES = 300
 BUSY_COUNTDOWN_SECONDS = 2
@@ -54,9 +57,11 @@ DELIVERY_COUNT_TTL_SECONDS = 24 * 60 * 60
 # a job still running is never delivered twice; well below the 1 h default, so a
 # killed worker's job comes back in about 20 minutes.
 VISIBILITY_TIMEOUT_SECONDS = 1200
-# On a warm shutdown, running jobs get this long to finish; then the worker requeues
-# them at once instead of leaving them for the visibility timeout. Keep it below the
-# container's stop grace period (docker-compose.yml: 60 s).
+# On a cold shutdown (SIGQUIT, which docker-compose.yml sends on stop), running jobs
+# get this long to finish; then the worker cancels the unfinished ones and their
+# messages go back to the queue at once, instead of waiting for the visibility
+# timeout. A warm shutdown (SIGTERM) waits for running jobs without a limit. Keep it
+# below the container's stop grace period (docker-compose.yml: 60 s).
 SOFT_SHUTDOWN_TIMEOUT_SECONDS = 50
 
 RECONCILE_INTERVAL_SECONDS = 60
@@ -67,6 +72,13 @@ RUNNING_GRACE_SECONDS = 900 + 120  # task_time_limit plus a margin
 # A task re-enqueued by one sweep is skipped by the sweeps that overlap it.
 RECONCILE_CLAIM_TTL_SECONDS = 120
 RECONCILE_BATCH_SIZE = 500
+# A task whose job is lost this many times is failed instead of re-enqueued again:
+# something about it keeps killing or losing its job.
+MAX_RECONCILES = 3
+RECONCILE_COUNT_TTL_SECONDS = 24 * 60 * 60
+TOO_MANY_RECONCILES_MESSAGE = (
+    "The task kept stalling and was stopped after 3 automatic restarts. Try again."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +128,24 @@ def _deliveries(job: Job) -> int:
     return int(count)
 
 
+def provider_retry_after(error: BaseException) -> float | None:
+    """The provider's Retry-After in seconds, capped; None if it sent none (or junk).
+
+    Only the delta-seconds form is read; an HTTP date falls back to the backoff.
+    """
+    if not isinstance(error, groq.APIStatusError):
+        return None
+    value = error.response.headers.get("retry-after")
+    try:
+        seconds = float(value) if value is not None else None
+    except ValueError:
+        return None
+    if seconds is None or seconds < 0 or seconds != seconds:  # NaN
+        return None
+    seconds = min(seconds, MAX_RETRY_AFTER_SECONDS)
+    return int(seconds) if seconds.is_integer() else seconds
+
+
 def _fail_poisoned(job: Job, task_id: uuid.UUID, busy_retries: int) -> str:
     """Fail the task of a message that keeps killing its worker; retry if that fails."""
     try:
@@ -157,12 +187,14 @@ def _attempt(
     except RETRYABLE_ERRORS as error:
         if failures >= MAX_RETRIES:
             raise  # run_segment has marked the task failed
-        countdown = get_exponential_backoff_interval(
-            factor=RETRY_BACKOFF_FACTOR_SECONDS,
-            retries=failures,
-            maximum=RETRY_BACKOFF_MAX_SECONDS,
-            full_jitter=True,
-        )
+        countdown = provider_retry_after(error)
+        if countdown is None:
+            countdown = get_exponential_backoff_interval(
+                factor=RETRY_BACKOFF_FACTOR_SECONDS,
+                retries=failures,
+                maximum=RETRY_BACKOFF_MAX_SECONDS,
+                full_jitter=True,
+            )
         raise job.retry(
             exc=error, countdown=countdown, kwargs={"busy_retries": busy_retries}
         ) from error
@@ -229,12 +261,25 @@ def _stuck_tasks() -> list:
                 ),
             )
         )
+        # The longest stuck first, so a full batch never starves the oldest tasks.
+        .order_by(Task.updated_at, Task.id)
         .limit(RECONCILE_BATCH_SIZE)
     )
     with sync_session() as session:
         rows = session.execute(query).all()
         session.commit()
     return rows
+
+
+def _reconcile_count(task_id: uuid.UUID) -> int:
+    """Count one more reconcile of the task; the count lasts a day."""
+    key = f"reconcile-count:{task_id}"
+    redis = get_sync_redis()
+    with redis.pipeline(transaction=True) as pipeline:
+        pipeline.incr(key)
+        pipeline.expire(key, RECONCILE_COUNT_TTL_SECONDS, nx=True)
+        count, _ = pipeline.execute()
+    return int(count)
 
 
 def reconcile_stuck_tasks() -> int:
@@ -244,7 +289,8 @@ def reconcile_stuck_tasks() -> int:
     decision whose resume was never enqueued (`awaiting_approval` with a decided
     newest approval), and a segment whose job vanished (`running` past the time
     limit). It takes no task lock: the jobs themselves are idempotent (task lock,
-    stale-decision check, interrupt ids), and the delivery cap still bounds them.
+    stale-decision check, interrupt ids), and the delivery cap still bounds them. A
+    task found stuck again after MAX_RECONCILES re-enqueues (within a day) is failed.
     """
     enqueued = 0
     for row in _stuck_tasks():
@@ -252,10 +298,18 @@ def reconcile_stuck_tasks() -> int:
             claimed = get_sync_redis().set(
                 f"reconcile:{row.id}", 1, nx=True, ex=RECONCILE_CLAIM_TTL_SECONDS
             )
+            reconciles = _reconcile_count(row.id) if claimed else 0
         except RedisError:
             logger.warning("reconciler cannot reach Redis; ending this sweep", exc_info=True)
             break
         if not claimed:
+            continue
+        if reconciles > MAX_RECONCILES:
+            logger.error("task %s was reconciled %s times; failing it", row.id, MAX_RECONCILES)
+            try:
+                fail_task(row.id, TOO_MANY_RECONCILES_MESSAGE)
+            except Exception:
+                logger.exception("reconciler could not fail task %s", row.id)
             continue
         decided = row.approval_id is not None and row.approval_status != ApprovalStatus.PENDING
         try:

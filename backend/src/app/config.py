@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,7 +15,11 @@ MIN_JWT_SECRET_LENGTH = 32
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=BACKEND_DIR / ".env", env_file_encoding="utf-8", extra="ignore"
+        env_file=BACKEND_DIR / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        # Values (database URLs with passwords, API keys) never appear in errors.
+        hide_input_in_errors=True,
     )
 
     app_env: Literal["development", "test", "production"] = "development"
@@ -50,7 +55,25 @@ class Settings(BaseSettings):
         """Hosted providers hand out postgres:// URLs; we only ship psycopg 3."""
         scheme, separator, rest = url.partition("://")
         if scheme in ("postgres", "postgresql"):
-            return f"postgresql+psycopg{separator}{rest}"
+            url = f"postgresql+psycopg{separator}{rest}"
+        return url
+
+    @field_validator("database_url")
+    @classmethod
+    def refuse_pooled_endpoints(cls, url: str) -> str:
+        """Refuse a pooler host, such as Neon's `-pooler` endpoint.
+
+        Those run PgBouncer in transaction mode, which hands each transaction to
+        any server connection: the session advisory lock that keeps two jobs off one
+        task, and the checkpointer's connection, would silently stop working.
+        """
+        host = (urlsplit(url).hostname or "").lower()
+        if "-pooler" in host:
+            raise ValueError(
+                "DATABASE_URL points at a connection pooler (its host contains "
+                "'-pooler'). Use the direct connection string instead: in Neon, turn "
+                "off 'Connection pooling' when copying it."
+            )
         return url
 
     @model_validator(mode="after")

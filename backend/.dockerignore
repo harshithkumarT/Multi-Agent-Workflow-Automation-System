@@ -12,4 +12,7 @@
 **/.coverage
 **/htmlcov
 evals/results/
+# Compose and documentation files; nothing at runtime reads them.
+docker/
+docs/
 Dockerfile*

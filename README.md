@@ -84,7 +84,8 @@ Requirements: Docker with Compose v2.24 or newer.
    python -c "import secrets; print(secrets.token_urlsafe(48))"
    ```
 
-   Then fill in the API keys:
+   Then fill in the API keys. If a value contains `$`, wrap it in single quotes
+   (`JWT_SECRET='abc$def'`): Compose would otherwise try to substitute it.
 
    | Variable | Needed for | Where to get it |
    |---|---|---|
@@ -108,14 +109,19 @@ Requirements: Docker with Compose v2.24 or newer.
    ```
 
 3. Open <http://localhost:8080>, register, and submit a task. Sent email lands in
-   Mailpit at <http://localhost:8025>; nothing is delivered to a real inbox.
+   Mailpit at <http://localhost:8025>; nothing is delivered to a real inbox. The API's
+   interactive docs are at <http://localhost:8080/api/docs>.
+
+   Use Chrome or Firefox locally: the stack runs in production mode, so the session
+   cookie is `Secure`, and Safari may refuse a `Secure` cookie on `http://localhost`
+   (log in then appears to do nothing). Serve the edge over HTTPS to use Safari.
 
 | Service | What it runs | Host address |
 |---|---|---|
 | `edge` | nginx: the only entry point; `/api/*` to the API, the rest to the frontend | 127.0.0.1:8080 |
 | `frontend` | Next.js standalone server | not published |
 | `migrate` | `alembic upgrade head` once per `up`, then exits | - |
-| `api` | uvicorn (API and SSE); starts after `migrate` succeeds | not published (`/api/health` through the edge) |
+| `api` | uvicorn (API and SSE); starts after `migrate` succeeds | not published (`/api/health` and the Swagger UI at `/api/docs` through the edge) |
 | `worker` | `celery -A app.worker worker --concurrency=4` | - |
 | `beat` | `celery -A app.worker beat`: the reconciler every 60 s (exactly one) | - |
 | `postgres` | `pgvector/pgvector:pg17` | 127.0.0.1:5433 |
@@ -137,7 +143,7 @@ compiled in), so it is a build argument in `docker-compose.yml`. Behind the edge
 `/api` never reaches Next.js; the rewrite serves `npm run dev` and direct use.
 
 **Email provider.** Without SMTP settings, mail goes to Mailpit (the container
-defaults are in `docker/backend.env`; `backend/.env` is read after it and wins). For
+defaults are in `backend/docker/compose.env`; `backend/.env` is read after it and wins). For
 a real provider, set in `backend/.env`:
 
 ```sh
@@ -151,6 +157,34 @@ SMTP_PASSWORD=...
 
 To deploy for real, terminate TLS at (or in front of) the edge; the session cookie is
 `Secure` in production.
+
+### Using Neon (or any managed Postgres)
+
+The `postgres` service is the local database for development and tests (its init
+script also creates `agentflow_test`). The backend services use it only when
+`backend/.env` sets no `DATABASE_URL`; the default lives in `backend/docker/compose.env`,
+which `backend/.env` overrides. To use Neon:
+
+1. In the Neon console, copy the **direct** connection string: turn *Connection
+   pooling* off, so the host has no `-pooler` in it. The pooled endpoint runs
+   PgBouncer in transaction mode, which breaks the session advisory lock that keeps
+   two jobs off one task and LangGraph's checkpointer, so the app refuses a `-pooler`
+   host at startup with an explanation.
+2. Put it in `backend/.env` as `DATABASE_URL`. Keep `?sslmode=require` (and
+   `channel_binding=require` if Neon includes it); the `postgresql://` and
+   `postgres://` forms are both accepted. If the password contains `$`, quote the value
+   in single quotes.
+3. `docker compose up --build -d`. The `migrate` service applies the migrations on the
+   first start; migration 0001 runs `CREATE EXTENSION IF NOT EXISTS vector` (pgvector
+   0.8 or newer). The local `postgres` container still starts, for tests and
+   `backend-dev`; tests always use the local `agentflow_test` database.
+
+Connections: Neon suspends an idle compute after about 5 minutes, so pooled
+connections are checked before use (`pool_pre_ping`) and replaced after 4 minutes.
+Each process (the api, each of the worker's 4 processes, beat) keeps up to 10
+pooled connections, plus one per running segment for its task lock and checkpointer,
+so the stack can open up to about 70 at peak. Keep that under your plan's connection
+limit (or lower `--concurrency`).
 
 ## Local development
 
@@ -207,6 +241,10 @@ pause or the end.
    the sender; request changes loops back to the executor and pauses again; reject
    finishes as `rejected`.
 
+Provider hiccups: a Groq rate limit (429) or server error (5xx) is retried like a
+dropped connection, waiting for the provider's `Retry-After` (up to 60 s) or the
+usual backoff; after 3 retries the task fails with "The AI provider is busy".
+
 Safety under redelivery: jobs are acknowledged late (`task_acks_late`, prefetch 1), so
 a crashed worker's job is delivered again. A session-level Postgres advisory lock per
 task means two jobs never run one task's graph at once, and the graph is checkpointed
@@ -224,10 +262,14 @@ The sender node goes through `run_side_effect` (`backend/src/app/workflow/sender
    concurrent job with the same key waits on the row lock, then finds it `done`.
 3. It locks the task row too and checks for **cancellation**: a cancelled task never
    sends. The task row stays locked until the outcome is recorded, so a cancel either
-   lands first (nothing is sent) or waits for the send to finish.
+   lands first (nothing is sent) or waits for the send to finish, and then gets 409
+   ("The email has already been sent"): a sent email is never hidden behind a
+   cancelled task.
 4. It sends, then records `done` with the result. A failed send is recorded `failed`
    and the job retries it, up to 3 times with backoff, then fails the task. Each retry
-   finds the row `failed`, not `done`, and sends again.
+   finds the row `failed`, not `done`, and sends again. A permanent refusal (an SMTP
+   5xx reply, such as an unknown recipient or bad credentials) is not retried: the task
+   fails with a readable message.
 5. The sender only runs for an approval that is `approved` for that task, and the
    recipient is read only from `tasks.recipient_email`, which the user typed. No code
    path takes it from model output.
@@ -257,7 +299,9 @@ It re-enqueues the job of any task whose job looks lost:
 It needs no lock of its own: the jobs are idempotent (task lock, stale-decision
 check, interrupt ids, the side-effect key), a short Redis claim stops overlapping
 sweeps from enqueuing a task twice, and a message delivered more than 5 times without
-finishing fails its task instead of crashing workers forever.
+finishing fails its task instead of crashing workers forever. A task found stuck again
+after 3 re-enqueues within a day is failed ("kept stalling") rather than retried
+forever, and each sweep takes the longest-stuck tasks first.
 
 Run exactly one beat. A second one (`docker compose up --scale beat=2`) schedules
 every sweep twice; the Redis claim makes the duplicate harmless, but it is wasted
@@ -266,9 +310,13 @@ minutes, which it does while it ticks.
 
 A job is acknowledged only when it finishes. Redis redelivers an unacknowledged job
 after the visibility timeout, 20 minutes (above the 15-minute job time limit, so a
-running job is never delivered twice). On `docker compose stop`, the worker gives
-running jobs 50 seconds (`worker_soft_shutdown_timeout`), then requeues the unfinished
-ones at once; the container's 60-second stop grace period leaves room for that.
+running job is never delivered twice). `docker compose stop worker` sends SIGQUIT,
+Celery's cold shutdown: running jobs get 50 seconds (`worker_soft_shutdown_timeout`)
+to finish, then the unfinished ones are cancelled and their messages go straight back
+to the queue, where the next worker picks them up and continues from the checkpoint.
+The container's 60-second stop grace period leaves room for that. (Celery's warm
+shutdown on SIGTERM would wait for jobs with no limit, until Docker's SIGKILL left
+them for the visibility timeout.)
 
 ## Live progress
 
@@ -288,7 +336,8 @@ never loses it. After the task's final event the stream ends, and a reconnect ge
   user's resource answers **404, never 403**, so ids cannot be probed.
 - **Rate limits** (Redis fixed windows): registration 5 per hour per IP; login 20 per
   minute per IP and 5 per minute per email; task creation 10 per minute per user.
-  `POST /tasks` also honours an `Idempotency-Key` header for 24 hours.
+  `POST /tasks` also honours an `Idempotency-Key` header for 24 hours. A user may hold
+  at most 5 live event streams at once; a sixth gets 429.
 - **Request size:** bodies over 64 KiB get 413, at the edge for `/api` and in the app,
   whether declared by `Content-Length` or streamed chunked. Prompts are 1 to 4000
   characters.
@@ -310,7 +359,7 @@ Rate limits are per client IP, and `X-Forwarded-For` is a header any client can 
 `TRUSTED_PROXY_COUNT` tells the API how many proxies in front of it set that header;
 at 0 the header is ignored.
 
-In the Compose stack the nginx `edge` (`docker/edge/nginx.conf`) is the only published
+In the Compose stack the nginx `edge` (`backend/docker/edge/nginx.conf`) is the only published
 entry point. It **overwrites** `X-Forwarded-For` with the address that connected to
 it (`$remote_addr`), rather than appending to what the client sent, so a spoofed value
 is discarded. The api runs with `TRUSTED_PROXY_COUNT=1` and therefore counts the real
@@ -367,7 +416,9 @@ Exit status 0 means every row passed and the mean relevance is at least 3.5.
 ## Repository layout
 
 ```
+.gitignore
 docker-compose.yml     the whole stack (plus the backend-dev profile)
+README.md
 backend/
   Dockerfile           production image for migrate, api, worker and beat
   Dockerfile.dev       Linux shell for development commands
@@ -375,13 +426,15 @@ backend/
   src/app/             FastAPI app, Celery worker, LangGraph workflow, tools
   evals/               dataset, runner and judge
   tests/               pytest suite
+  docker/
+    compose.env        container defaults for the backend services (local DB, Mailpit)
+    edge/nginx.conf    the edge (the stack's entry point)
+    postgres/          creates the test database when the local postgres first starts
+  docs/
+    design/            design spec (architecture and decisions)
+    plans/             implementation plan
 frontend/
   Dockerfile           multi-stage Next.js standalone build
   app/                 pages: /login, /register, /tasks, /tasks/[id], /approvals
   components/          task form, timeline, agent graph, approval panel
-docker/edge/           nginx config for the edge (the stack's entry point)
-docker/backend.env     container defaults for the backend services (Mailpit SMTP)
-docker/postgres/       creates the test database on first start
-docs/design/           design spec (architecture and decisions)
-docs/plans/            implementation plan
 ```

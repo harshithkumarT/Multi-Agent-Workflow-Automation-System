@@ -14,7 +14,7 @@ from sqlalchemy import select
 from app import mailer
 from app.db import sync_session
 from app.llm import FakeLLM, ToolCall, ToolTurn, set_llm_for_tests
-from app.mailer import MailError, send_email, set_mailer_for_tests
+from app.mailer import MailError, MailRejected, send_email, set_mailer_for_tests
 from app.memory import HashEmbedder, PgVectorMemoryStore, set_memory_store_for_tests
 from app.models import (
     Approval,
@@ -421,14 +421,14 @@ def test_failed_quit_still_records_the_send_as_done(db, task, monkeypatch):
     assert row.status == SideEffectStatus.DONE
 
 
-def test_send_email_raises_mail_error_when_the_message_is_refused(monkeypatch):
+def test_send_email_raises_mail_rejected_when_the_message_is_refused(monkeypatch):
     class RefusingSMTP(FakeSMTP):
         def send_message(self, message):
             raise smtplib.SMTPDataError(554, b"rejected")
 
     monkeypatch.setattr(smtplib, "SMTP", RefusingSMTP)
 
-    with pytest.raises(MailError, match="rejected"):
+    with pytest.raises(MailRejected, match="rejected"):
         send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
 
 
@@ -559,15 +559,16 @@ def test_login_without_starttls_when_only_a_username_is_set(monkeypatch, setting
 
 
 @pytest.mark.parametrize(
-    "step, error",
+    "step, error, raised",
     [
-        ("starttls", smtplib.SMTPNotSupportedError("STARTTLS extension not supported")),
-        ("starttls", ssl.SSLCertVerificationError("certificate verify failed")),
-        ("login", smtplib.SMTPAuthenticationError(535, b"bad credentials")),
+        ("starttls", smtplib.SMTPNotSupportedError("STARTTLS not supported"), MailError),
+        ("starttls", ssl.SSLCertVerificationError("certificate verify failed"), MailError),
+        # Wrong credentials stay wrong: a permanent (5xx) refusal is not retried.
+        ("login", smtplib.SMTPAuthenticationError(535, b"bad credentials"), MailRejected),
     ],
 )
 def test_a_failed_upgrade_or_login_is_a_mail_error_and_sends_nothing(
-    monkeypatch, settings, step, error
+    monkeypatch, settings, step, error, raised
 ):
     class FailingSMTP(FakeSMTP):
         pass
@@ -583,9 +584,75 @@ def test_a_failed_upgrade_or_login_is_a_mail_error_and_sends_nothing(
     monkeypatch.setattr(settings, "smtp_username", "mailer@example.com")
     monkeypatch.setattr(settings, "smtp_password", SecretStr("smtp-password"))
 
-    with pytest.raises(MailError):
+    with pytest.raises(raised):
         send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
 
     [smtp] = FakeSMTP.instances
     assert smtp.messages == []
     assert smtp.steps[-1] == ("close",)
+
+
+@pytest.mark.parametrize(
+    "error, raised",
+    [
+        (smtplib.SMTPDataError(451, b"try again later"), MailError),
+        (smtplib.SMTPDataError(552, b"message too big"), MailRejected),
+        (
+            smtplib.SMTPSenderRefused(553, b"sender not allowed", "agentflow@localhost"),
+            MailRejected,
+        ),
+        (smtplib.SMTPSenderRefused(421, b"too busy", "agentflow@localhost"), MailError),
+        (smtplib.SMTPRecipientsRefused({"boss@example.com": (550, b"no such user")}), MailRejected),
+        (smtplib.SMTPRecipientsRefused({"boss@example.com": (450, b"mailbox busy")}), MailError),
+        (smtplib.SMTPServerDisconnected("gone"), MailError),
+    ],
+)
+def test_permanent_refusals_are_mail_rejected_and_temporary_ones_mail_error(
+    monkeypatch, error, raised
+):
+    class RefusingSMTP(FakeSMTP):
+        def send_message(self, message):
+            raise error
+
+    monkeypatch.setattr(smtplib, "SMTP", RefusingSMTP)
+
+    with pytest.raises(raised) as caught:
+        send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    assert type(caught.value) is raised  # MailRejected is not a (retryable) MailError
+
+
+def test_logging_in_without_starttls_is_warned_about(monkeypatch, settings, caplog):
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(settings, "smtp_username", "mailer@example.com")
+    monkeypatch.setattr(settings, "smtp_password", SecretStr("smtp-password"))
+
+    send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    assert "without STARTTLS" in caplog.text
+    assert "smtp-password" not in caplog.text
+
+
+def test_a_permanently_refused_email_fails_the_task_without_a_retry(db, task):
+    approval = add_approval(db, task)
+
+    def refuse(**message):
+        raise MailRejected("could not send email: SMTPRecipientsRefused: 550 no such user")
+
+    set_mailer_for_tests(refuse)
+    try:
+        from app.workflow import runner
+
+        assert not isinstance(MailRejected("x"), runner.RETRYABLE_ERRORS)
+        assert isinstance(MailRejected("x"), runner.DETERMINISTIC_ERRORS)
+        assert (
+            runner.user_error_message(MailRejected("550 no such user"))
+            == (runner.USER_ERROR_MESSAGES["MailRejected"])
+        )
+        with pytest.raises(MailRejected):
+            sender(state_for(task, approval.id))
+    finally:
+        set_mailer_for_tests(None)
+    [row] = side_effects(db, task)
+    assert row.status == SideEffectStatus.FAILED

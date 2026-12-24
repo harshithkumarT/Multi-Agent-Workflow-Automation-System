@@ -19,6 +19,7 @@ from sqlalchemy import TextClause, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app import locks
 from app.db import async_session
 from app.models import TaskEvent
 from app.redis_client import get_redis, get_sync_redis
@@ -54,7 +55,7 @@ WAKEUP_TIMEOUT_SECONDS = 2.0
 # Ids are assigned at INSERT but become visible at COMMIT. Serialising each task's
 # inserts until commit makes rows visible in id order, so a reader that keeps
 # only `id > cursor` never skips a row that commits late.
-_TASK_LOCK = text("SELECT pg_advisory_xact_lock(hashtext(:key))")
+_TASK_LOCK = text(f"SELECT pg_advisory_xact_lock({locks.TASK_EVENTS}, hashtext(:key))")
 
 logger = logging.getLogger(__name__)
 

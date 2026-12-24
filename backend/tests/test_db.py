@@ -3,6 +3,7 @@ import pytest
 from sqlalchemy import text
 
 from app.db import (
+    ENGINE_OPTIONS,
     async_session,
     dispose_engines,
     get_async_engine,
@@ -84,3 +85,30 @@ def test_engines_never_log_bound_parameters():
     # Parameters carry memory text, embeddings and email drafts.
     assert get_sync_engine().hide_parameters is True
     assert get_async_engine().sync_engine.hide_parameters is True
+
+
+def test_engines_survive_a_managed_database_dropping_idle_connections():
+    # Neon suspends an idle compute after about 5 minutes and closes its connections:
+    # check each one before use and never keep one past 4 minutes.
+    assert ENGINE_OPTIONS["pool_pre_ping"] is True
+    assert ENGINE_OPTIONS["pool_recycle"] == 240
+    assert get_sync_engine().pool._recycle == 240
+    # Per process: (api + worker processes + beat) x (pool_size + max_overflow) must
+    # stay under the database plan's connection limit.
+    assert (ENGINE_OPTIONS["pool_size"], ENGINE_OPTIONS["max_overflow"]) == (5, 5)
+    assert get_sync_engine().pool.size() == 5
+
+
+def test_psycopg_dsn_keeps_tls_parameters(monkeypatch):
+    from app import db as db_module
+    from app.config import Settings
+
+    url = "postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+    monkeypatch.setattr(
+        db_module, "get_settings", lambda: Settings(_env_file=None, database_url=url)
+    )
+
+    dsn = psycopg_dsn()
+
+    assert dsn.startswith("postgresql://u:p@ep-x.aws.neon.tech/neondb?")
+    assert "sslmode=require" in dsn and "channel_binding=require" in dsn

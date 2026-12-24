@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12, uv, FastAPI, SQLAlchemy 2 + psycopg 3, Alembic, LangGraph + `langgraph-checkpoint-postgres`, langchain-groq, Celery + Redis, PostgreSQL 17 with pgvector, pytest. Next.js 16.5, React 19, Tailwind 4, `@xyflow/react`.
 
-**Spec:** `docs/design/2026-12-24-agent-workflow-platform-design.md`
+**Spec:** `backend/docs/design/2026-12-24-agent-workflow-platform-design.md`
 
 ## Global Constraints
 

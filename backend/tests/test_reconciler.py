@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import redis
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.models import Approval, ApprovalStatus, Task, TaskStatus, User
 from app.workflow import runner
@@ -132,3 +132,42 @@ def test_the_sweep_runs_every_minute():
     [entry] = celery_app.conf.beat_schedule.values()
     assert entry["task"] == "agentflow.reconcile_stuck_tasks"
     assert entry["schedule"] == 60
+
+
+def test_a_task_reconciled_three_times_is_failed_the_next_time(db, make_task, enqueued, settings):
+    from app.models import TaskEvent
+    from app.worker import MAX_RECONCILES
+
+    stuck = make_task(TaskStatus.QUEUED, updated_seconds_ago=180)
+
+    for _ in range(MAX_RECONCILES + 1):
+        # Each sweep after the claim expires, as if the job were lost again.
+        with redis.Redis.from_url(settings.redis_url) as client:
+            client.delete(f"reconcile:{stuck.id}")
+        sweep()
+
+    assert MAX_RECONCILES == 3
+    assert enqueued == [("run_task", (str(stuck.id),))] * 3
+    db.expire_all()
+    failed = db.get(Task, stuck.id)
+    assert failed.status == TaskStatus.FAILED
+    assert "restart" in failed.error
+    last = db.scalars(
+        select(TaskEvent.type).where(TaskEvent.task_id == stuck.id).order_by(TaskEvent.id.desc())
+    ).first()
+    assert last == "task.failed"
+    with redis.Redis.from_url(settings.redis_url) as client:
+        assert 0 < client.ttl(f"reconcile-count:{stuck.id}") <= 24 * 60 * 60
+
+
+def test_the_sweep_takes_the_longest_stuck_tasks_first(make_task, enqueued, monkeypatch):
+    from app import worker
+
+    monkeypatch.setattr(worker, "RECONCILE_BATCH_SIZE", 1)
+    make_task(TaskStatus.QUEUED, updated_seconds_ago=200)
+    oldest = make_task(TaskStatus.QUEUED, updated_seconds_ago=5000)
+    make_task(TaskStatus.QUEUED, updated_seconds_ago=300)
+
+    sweep()
+
+    assert enqueued == [("run_task", (str(oldest.id),))]

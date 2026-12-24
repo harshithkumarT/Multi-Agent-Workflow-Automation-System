@@ -46,6 +46,8 @@ asyncio_default_fixture_loop_scope = "function"
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# The design spec and plan quote code as written then; they are not lint targets.
+extend-exclude = ["docs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "ASYNC"]

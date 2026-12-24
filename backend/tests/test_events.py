@@ -605,3 +605,64 @@ async def test_stream_requires_authentication(client, db):
     response = await client.get(f"/tasks/{task.id}/events")
 
     assert response.status_code == 401
+
+
+async def open_streams_count(settings, user_id) -> int:
+    async with redis.asyncio.Redis.from_url(settings.redis_url) as client:
+        value = await client.get(f"sse-open:{user_id}")
+    return int(value or 0)
+
+
+async def test_a_user_may_hold_five_streams_and_the_sixth_gets_429(
+    live_server, owner, db, settings
+):
+    from contextlib import AsyncExitStack
+
+    from app.routes.events import MAX_STREAMS_PER_USER
+
+    _, token, user_id = owner
+    task = new_task(db, user_id)
+    events.emit_event(db, task.id, "task.created")
+
+    assert MAX_STREAMS_PER_USER == 5
+    async with asyncio.timeout(20), AsyncExitStack() as stack:
+        streams = []
+        for _ in range(MAX_STREAMS_PER_USER):
+            response = await stack.enter_async_context(open_stream(live_server, token, task.id))
+            assert response.status_code == 200
+            # Keep the reader: a collected one closes its stream.
+            reader = messages(response)
+            await next_event(reader)
+            streams.append(reader)
+        assert await open_streams_count(settings, user_id) == 5
+
+        async with open_stream(live_server, token, task.id) as sixth:
+            assert sixth.status_code == 429
+            assert "streams" in (await sixth.aread()).decode()
+        assert await open_streams_count(settings, user_id) == 5
+
+    # Closed streams give their slots back once the server notices the disconnect.
+    remaining = []
+    for _ in range(50):  # up to 10 s
+        remaining.append(await open_streams_count(settings, user_id))
+        if remaining[-1] == 0:
+            break
+        await asyncio.sleep(0.2)  # noqa: ASYNC110 (polling another process's counter)
+    assert remaining[-1] == 0, remaining
+    async with asyncio.timeout(5), open_stream(live_server, token, task.id) as again:
+        assert again.status_code == 200
+
+
+async def test_the_open_stream_counter_expires_as_a_safety_net(live_server, owner, db, settings):
+    from app.routes.events import STREAM_COUNTER_TTL_SECONDS
+
+    _, token, user_id = owner
+    task = new_task(db, user_id)
+    events.emit_event(db, task.id, "task.created")
+
+    async with asyncio.timeout(5), open_stream(live_server, token, task.id) as response:
+        await next_event(messages(response))
+        async with redis.asyncio.Redis.from_url(settings.redis_url) as client:
+            ttl = await client.ttl(f"sse-open:{user_id}")
+    # Longer than the edge's one-hour read timeout, so a live stream never loses its slot.
+    assert 3600 < ttl <= STREAM_COUNTER_TTL_SECONDS

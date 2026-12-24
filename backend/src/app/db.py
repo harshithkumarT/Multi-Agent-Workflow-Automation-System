@@ -33,8 +33,17 @@ def json_dumps(value: Any) -> str:
     return json.dumps(value, default=_json_default)
 
 
+# Managed Postgres (Neon) suspends an idle compute after about 5 minutes and drops its
+# connections: each pooled connection is checked before use and replaced after 4
+# minutes. Connection budget: every process (the api, each worker process, beat) has
+# its own pool of up to pool_size + max_overflow connections, plus one per running
+# segment for its task lock and checkpointer, and the total must stay under the
+# database plan's limit.
 ENGINE_OPTIONS = {
     "pool_pre_ping": True,
+    "pool_recycle": 240,
+    "pool_size": 5,
+    "max_overflow": 5,
     "connect_args": {"connect_timeout": 5},
     "json_serializer": json_dumps,
     # Bound values (memory text, embeddings, email drafts) stay out of logs and errors.
