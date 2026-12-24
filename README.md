@@ -241,6 +241,10 @@ pause or the end.
    the sender; request changes loops back to the executor and pauses again; reject
    finishes as `rejected`.
 
+Provider hiccups: a Groq rate limit (429) or server error (5xx) is retried like a
+dropped connection, waiting for the provider's `Retry-After` (up to 60 s) or the
+usual backoff; after 3 retries the task fails with "The AI provider is busy".
+
 Safety under redelivery: jobs are acknowledged late (`task_acks_late`, prefetch 1), so
 a crashed worker's job is delivered again. A session-level Postgres advisory lock per
 task means two jobs never run one task's graph at once, and the graph is checkpointed
@@ -258,10 +262,14 @@ The sender node goes through `run_side_effect` (`backend/src/app/workflow/sender
    concurrent job with the same key waits on the row lock, then finds it `done`.
 3. It locks the task row too and checks for **cancellation**: a cancelled task never
    sends. The task row stays locked until the outcome is recorded, so a cancel either
-   lands first (nothing is sent) or waits for the send to finish.
+   lands first (nothing is sent) or waits for the send to finish, and then gets 409
+   ("The email has already been sent"): a sent email is never hidden behind a
+   cancelled task.
 4. It sends, then records `done` with the result. A failed send is recorded `failed`
    and the job retries it, up to 3 times with backoff, then fails the task. Each retry
-   finds the row `failed`, not `done`, and sends again.
+   finds the row `failed`, not `done`, and sends again. A permanent refusal (an SMTP
+   5xx reply, such as an unknown recipient or bad credentials) is not retried: the task
+   fails with a readable message.
 5. The sender only runs for an approval that is `approved` for that task, and the
    recipient is read only from `tasks.recipient_email`, which the user typed. No code
    path takes it from model output.
@@ -291,7 +299,9 @@ It re-enqueues the job of any task whose job looks lost:
 It needs no lock of its own: the jobs are idempotent (task lock, stale-decision
 check, interrupt ids, the side-effect key), a short Redis claim stops overlapping
 sweeps from enqueuing a task twice, and a message delivered more than 5 times without
-finishing fails its task instead of crashing workers forever.
+finishing fails its task instead of crashing workers forever. A task found stuck again
+after 3 re-enqueues within a day is failed ("kept stalling") rather than retried
+forever, and each sweep takes the longest-stuck tasks first.
 
 Run exactly one beat. A second one (`docker compose up --scale beat=2`) schedules
 every sweep twice; the Redis claim makes the duplicate harmless, but it is wasted
@@ -326,7 +336,8 @@ never loses it. After the task's final event the stream ends, and a reconnect ge
   user's resource answers **404, never 403**, so ids cannot be probed.
 - **Rate limits** (Redis fixed windows): registration 5 per hour per IP; login 20 per
   minute per IP and 5 per minute per email; task creation 10 per minute per user.
-  `POST /tasks` also honours an `Idempotency-Key` header for 24 hours.
+  `POST /tasks` also honours an `Idempotency-Key` header for 24 hours. A user may hold
+  at most 5 live event streams at once; a sixth gets 429.
 - **Request size:** bodies over 64 KiB get 413, at the edge for `/api` and in the app,
   whether declared by `Content-Length` or streamed chunked. Prompts are 1 to 4000
   characters.
