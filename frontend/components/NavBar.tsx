@@ -4,7 +4,6 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { api, APPROVALS_CHANGED, errorMessage, loginUrl, onUnauthorized } from "@/lib/api";
-import type { User } from "@/lib/types";
 import ThemeToggle from "./ThemeToggle";
 
 const AUTH_PAGES = ["/login", "/register"];
@@ -44,7 +43,6 @@ export default function NavBar() {
   const pathname = usePathname();
   const router = useRouter();
   const onAuthPage = AUTH_PAGES.includes(pathname);
-  const [user, setUser] = useState<User | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
@@ -59,15 +57,14 @@ export default function NavBar() {
     [router],
   );
 
-  // Re-read on every navigation, so the count and the user follow a login or a decision.
+  // Re-read on every navigation, so the count follows a login or a decision.
   useEffect(() => {
     if (onAuthPage) return;
     const controller = new AbortController();
     const { signal } = controller;
 
-    api.me({ signal }).then(setUser, () => {
-      // A 401 redirects to /login inside api.request; other errors leave the bar as it was.
-    });
+    // Checks the session: a 401 redirects to /login inside api.request.
+    api.me({ signal }).catch(() => {});
 
     const loadPending = () => {
       api.listApprovals({ status: "pending", limit: PENDING_LIMIT }, { signal }).then(
@@ -125,12 +122,6 @@ export default function NavBar() {
           )}
         </NavLink>
         <div className="ml-auto flex min-w-0 items-center gap-1">
-          {user && (
-            <span className="truncate text-sm text-muted max-md:sr-only">
-              <span className="sr-only">Signed in as </span>
-              {user.email}
-            </span>
-          )}
           <ThemeToggle />
           <button
             type="button"
