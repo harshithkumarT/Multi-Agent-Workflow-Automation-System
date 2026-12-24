@@ -77,6 +77,17 @@ TERMINAL_STATUSES = frozenset(
 )
 OUTCOME_EVENTS = {TaskStatus.COMPLETED: "task.completed", TaskStatus.REJECTED: "task.rejected"}
 ERROR_EVENT_CHARS = 500
+
+# What the user sees in tasks.error. Exception text can hold provider responses,
+# connection strings or prompt fragments, so it is logged and never stored.
+INTERNAL_ERROR_MESSAGE = "An internal error stopped this task."
+UNAVAILABLE_MESSAGE = "A service this task depends on was unavailable. Try again later."
+USER_ERROR_MESSAGES = {
+    "LLMOutputError": "The AI model returned output in an unexpected format, even after a retry.",
+    "MailError": "The email could not be sent because the mail server was unavailable.",
+    "ApprovalMissing": "The approval for this task could not be found, so nothing was sent.",
+    "SegmentError": "The task could not continue from where it stopped.",
+}
 NOT_FOUND = "not_found"
 _NOTHING_TO_RUN = object()
 
@@ -395,8 +406,26 @@ def fail_task(task_id: uuid.UUID, message: str) -> str:
     return _fail(task_id, message)
 
 
+def user_error_message(error: BaseException) -> str:
+    """A safe, readable account of `error` for the task's owner."""
+    if isinstance(error, ResearchFailed):
+        return error.user_message
+    known = USER_ERROR_MESSAGES.get(type(error).__name__)
+    if known is not None:
+        return known
+    if isinstance(error, RETRYABLE_ERRORS):
+        return UNAVAILABLE_MESSAGE
+    return INTERNAL_ERROR_MESSAGE
+
+
 def _fail(task_id: uuid.UUID, error: BaseException | str) -> str:
-    message = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
+    """Mark the task failed. A string is stored as given (callers write it for the user);
+    an exception is stored as a user-facing message and logged in full."""
+    if isinstance(error, str):
+        message = error
+    else:
+        message = user_error_message(error)
+        logger.error("task %s failed: %s: %s", task_id, type(error).__name__, error)
     with sync_session() as session:
         moved = session.execute(
             update(Task)

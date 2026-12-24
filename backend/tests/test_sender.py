@@ -1,4 +1,5 @@
 import smtplib
+import ssl
 import threading
 import time
 import uuid
@@ -7,6 +8,7 @@ import httpx
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
+from pydantic import SecretStr
 from sqlalchemy import select
 
 from app import mailer
@@ -358,6 +360,9 @@ class FakeSMTP:
     def __init__(self, host, port, timeout):
         self.host, self.port, self.timeout = host, port, timeout
         self.messages = []
+        # The protocol steps in order: ("starttls", context), ("login", user, password),
+        # ("send",), ("quit",), ("close",).
+        self.steps = []
         FakeSMTP.instances.append(self)
 
     def __enter__(self):
@@ -368,14 +373,21 @@ class FakeSMTP:
         self.quit()
         return False
 
+    def starttls(self, *, context=None):
+        self.steps.append(("starttls", context))
+
+    def login(self, user, password):
+        self.steps.append(("login", user, password))
+
     def send_message(self, message):
+        self.steps.append(("send",))
         self.messages.append(message)
 
     def quit(self):
-        pass
+        self.steps.append(("quit",))
 
     def close(self):
-        pass
+        self.steps.append(("close",))
 
 
 class QuitFailsSMTP(FakeSMTP):
@@ -494,3 +506,86 @@ def test_a_side_effect_of_a_cancelled_task_does_not_run(db, task):
     assert calls == []
     [row] = side_effects(db, task)
     assert row.status == SideEffectStatus.PENDING  # never done, so it can never be skipped past
+
+
+def test_plain_smtp_neither_upgrades_nor_logs_in(monkeypatch):
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+
+    send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    [smtp] = FakeSMTP.instances
+    assert smtp.steps == [("send",), ("quit",)]
+
+
+def test_starttls_upgrades_with_a_verifying_context_then_logs_in_before_sending(
+    monkeypatch, settings
+):
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(settings, "smtp_starttls", True)
+    monkeypatch.setattr(settings, "smtp_username", "mailer@example.com")
+    monkeypatch.setattr(settings, "smtp_password", SecretStr("smtp-password"))
+
+    send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    [smtp] = FakeSMTP.instances
+    [name, context] = smtp.steps[0]
+    assert name == "starttls"
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert smtp.steps[1:] == [
+        ("login", "mailer@example.com", "smtp-password"),
+        ("send",),
+        ("quit",),
+    ]
+
+
+def test_login_without_starttls_when_only_a_username_is_set(monkeypatch, settings):
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(settings, "smtp_username", "mailer@example.com")
+    monkeypatch.setattr(settings, "smtp_password", SecretStr("smtp-password"))
+
+    send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    [smtp] = FakeSMTP.instances
+    assert smtp.steps == [
+        ("login", "mailer@example.com", "smtp-password"),
+        ("send",),
+        ("quit",),
+    ]
+
+
+@pytest.mark.parametrize(
+    "step, error",
+    [
+        ("starttls", smtplib.SMTPNotSupportedError("STARTTLS extension not supported")),
+        ("starttls", ssl.SSLCertVerificationError("certificate verify failed")),
+        ("login", smtplib.SMTPAuthenticationError(535, b"bad credentials")),
+    ],
+)
+def test_a_failed_upgrade_or_login_is_a_mail_error_and_sends_nothing(
+    monkeypatch, settings, step, error
+):
+    class FailingSMTP(FakeSMTP):
+        pass
+
+    def fail(self, *args, **kwargs):
+        self.steps.append((step,))
+        raise error
+
+    setattr(FailingSMTP, step, fail)
+    FakeSMTP.instances = []
+    monkeypatch.setattr(smtplib, "SMTP", FailingSMTP)
+    monkeypatch.setattr(settings, "smtp_starttls", True)
+    monkeypatch.setattr(settings, "smtp_username", "mailer@example.com")
+    monkeypatch.setattr(settings, "smtp_password", SecretStr("smtp-password"))
+
+    with pytest.raises(MailError):
+        send_email(to="boss@example.com", subject="s", body="b", message_id="<k@agentflow>")
+
+    [smtp] = FakeSMTP.instances
+    assert smtp.messages == []
+    assert smtp.steps[-1] == ("close",)

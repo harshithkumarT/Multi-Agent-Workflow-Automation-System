@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.deps import DbSession, OwnedTask
@@ -17,6 +17,7 @@ router = APIRouter(tags=["events"])
 
 
 async def stream_cursor(
+    response: Response,
     task: OwnedTask,
     db: DbSession,
     after: Annotated[int, Query(ge=0, le=MAX_EVENT_ID)] = 0,
@@ -29,6 +30,13 @@ async def stream_cursor(
     Once the client has seen the task's final event, answers 204, which tells a
     browser's EventSource to stop reconnecting instead of waiting forever.
     """
+    # Set here, not in the endpoint: a generator's body runs only after the headers
+    # are sent. FastAPI already sends `Cache-Control: no-cache` and
+    # `X-Accel-Buffering: no`; these headers are added to its own, so the response
+    # carries `no-cache, no-transform`. no-transform stops a proxy that compresses
+    # (the frontend's /api rewrite) from gzipping the stream, which would hold events
+    # back until a buffer fills.
+    response.headers["Cache-Control"] = "no-transform"
     cursor = last_event_id if last_event_id is not None else after
     ended = await has_ended(db, task.id, cursor)
     await db.commit()

@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Environment variables
 .env
@@ -22,3 +25,6 @@ out/
 # OS files
 .DS_Store
 Thumbs.db
+# Evaluation reports
+backend/evals/results/*
+!backend/evals/results/.gitkeep

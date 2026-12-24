@@ -170,6 +170,8 @@ async def test_detail_includes_result_totals_and_the_pending_approval(auth_clien
     assert float(body["cost_usd"]) == 0
     assert body["pending_approval"]["id"] == str(approval.id)
     assert body["pending_approval"]["payload"]["email_subject"] == "S"
+    assert body["change_request_count"] == 0
+    assert body["max_change_requests"] == 3
 
 
 async def test_cancel_from_awaiting_approval_rejects_the_pending_approval(
@@ -322,3 +324,22 @@ async def test_the_key_is_claimed_briefly_until_the_task_is_committed(
     with redis.Redis.from_url(settings.redis_url) as client:
         [key] = client.keys("idempotency:*")
         assert client.ttl(key) > 86000
+
+
+async def test_detail_counts_the_change_requests_already_made(auth_client, db, enqueued):
+    user = await new_user(auth_client)
+    task_id = uuid.UUID((await user.post("/tasks", json=BODY)).json()["id"])
+    set_status(db, task_id, TaskStatus.AWAITING_APPROVAL)
+    payload = {"kind": "send_email", "email_subject": "S", "email_body": "B", "report": "R"}
+    for status in (
+        ApprovalStatus.CHANGES_REQUESTED,
+        ApprovalStatus.CHANGES_REQUESTED,
+        ApprovalStatus.PENDING,
+    ):
+        db.add(Approval(task_id=task_id, payload=payload, status=status))
+    db.commit()
+
+    body = (await user.get(f"/tasks/{task_id}")).json()
+
+    assert body["change_request_count"] == 2
+    assert body["max_change_requests"] == 3

@@ -50,6 +50,15 @@ BUSY_JITTER_SECONDS = 3
 MAX_DELIVERIES = 5
 DELIVERY_COUNT_TTL_SECONDS = 24 * 60 * 60
 
+# Redis redelivers a job not acknowledged within this time. Above task_time_limit, so
+# a job still running is never delivered twice; well below the 1 h default, so a
+# killed worker's job comes back in about 20 minutes.
+VISIBILITY_TIMEOUT_SECONDS = 1200
+# On a warm shutdown, running jobs get this long to finish; then the worker requeues
+# them at once instead of leaving them for the visibility timeout. Keep it below the
+# container's stop grace period (docker-compose.yml: 60 s).
+SOFT_SHUTDOWN_TIMEOUT_SECONDS = 50
+
 RECONCILE_INTERVAL_SECONDS = 60
 # How long a task may sit before its job is presumed lost.
 QUEUED_GRACE_SECONDS = 120
@@ -74,6 +83,8 @@ celery_app.conf.update(
     task_time_limit=900,
     task_soft_time_limit=840,
     broker_connection_retry_on_startup=True,
+    broker_transport_options={"visibility_timeout": VISIBILITY_TIMEOUT_SECONDS},
+    worker_soft_shutdown_timeout=SOFT_SHUTDOWN_TIMEOUT_SECONDS,
     beat_schedule={
         "reconcile-stuck-tasks": {
             "task": "agentflow.reconcile_stuck_tasks",

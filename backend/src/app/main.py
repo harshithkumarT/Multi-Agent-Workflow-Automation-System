@@ -15,6 +15,9 @@ from app.redis_client import close_redis
 from app.routes import approvals, auth, events, tasks
 
 HEALTH_TIMEOUT_SECONDS = 5
+# The largest request is a 4000-character prompt; anything near this is not a client of
+# ours. Applies to a declared Content-Length and to chunked bodies alike: either gets 413.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +50,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     configure_logging()
-    app = FastAPI(title="Agent Workflow Platform", lifespan=lifespan)
+    app = FastAPI(
+        title="Agent Workflow Platform",
+        lifespan=lifespan,
+        max_body_size=MAX_REQUEST_BODY_BYTES,
+    )
 
     app.add_middleware(
         CORSMiddleware,
