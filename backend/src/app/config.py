@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     jwt_ttl_minutes: int = 60
 
     groq_api_key: str = Field("", repr=False)
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     # Also embeds long-term memories, whichever provider runs the agents.
     gemini_api_key: str = Field("", repr=False)
     gemini_model: str = "gemini-3.5-flash-lite"

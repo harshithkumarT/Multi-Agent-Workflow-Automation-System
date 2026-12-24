@@ -76,7 +76,7 @@ Requirements: Docker with Compose v2.24 or newer.
 
    `LLM_PROVIDER` picks who runs the agents: `auto` (the default) uses Groq when
    `GROQ_API_KEY` is set and Gemini otherwise; `groq` or `gemini` forces one. The models
-   are `GROQ_MODEL` (default `llama-3.3-70b-versatile`) and `GEMINI_MODEL` (default
+   are `GROQ_MODEL` (default `openai/gpt-oss-120b`) and `GEMINI_MODEL` (default
    `gemini-3.5-flash-lite`).
 
    The Compose stack runs with `APP_ENV=production`, which refuses to start the
