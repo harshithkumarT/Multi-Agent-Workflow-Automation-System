@@ -131,6 +131,20 @@ async def read_events(
     return list(result)
 
 
+async def has_ended(session: AsyncSession, task_id: uuid.UUID, cursor: int) -> bool:
+    """Whether the task's final event is at or before the cursor: nothing more will come."""
+    terminal_id = await session.scalar(
+        select(TaskEvent.id)
+        .where(
+            TaskEvent.task_id == task_id,
+            TaskEvent.type.in_(TERMINAL_EVENT_TYPES),
+            TaskEvent.id <= cursor,
+        )
+        .limit(1)
+    )
+    return terminal_id is not None
+
+
 async def _subscribe(task_id: uuid.UUID) -> PubSub | None:
     pubsub = get_redis().pubsub(ignore_subscribe_messages=True)
     try:
@@ -167,11 +181,13 @@ async def follow_events(
     Ends after a terminal event or once the client has gone.
     """
     resources = AsyncExitStack()
-    pubsub: PubSub | None = None
     try:
         session = await resources.enter_async_context(async_session())
         # Subscribe before the first read, so nothing committed in between is missed.
         pubsub = await _subscribe(task_id)
+        if pubsub is not None:
+            # Closing twice is harmless, should the wait below already have closed it.
+            resources.push_async_callback(pubsub.aclose)
         cursor = after_id
         while not await is_disconnected():
             batch = await read_events(session, task_id, cursor)
@@ -187,7 +203,6 @@ async def follow_events(
                 pubsub = await _wait_for_wakeup(pubsub, task_id)
     finally:
         # A disconnect cancels the stream; cleanup must still finish.
+        # The stack runs every callback even if one fails.
         with anyio.CancelScope(shield=True):
-            if pubsub is not None:
-                await pubsub.aclose()
             await resources.aclose()

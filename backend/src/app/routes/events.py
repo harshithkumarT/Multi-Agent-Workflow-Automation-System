@@ -10,7 +10,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from sqlalchemy import select
 
 from app.deps import CurrentUser, DbSession
-from app.events import follow_events
+from app.events import follow_events, has_ended
 from app.models import Task
 
 router = APIRouter(tags=["events"])
@@ -25,19 +25,35 @@ async def owned_task_id(task_id: uuid.UUID, user: CurrentUser, db: DbSession) ->
     return owned
 
 
+async def stream_cursor(
+    task_id: Annotated[uuid.UUID, Depends(owned_task_id)],
+    db: DbSession,
+    after: Annotated[int, Query(ge=0)] = 0,
+    last_event_id: Annotated[int | None, Header(alias="Last-Event-ID", ge=0)] = None,
+) -> int:
+    """The id to replay after: Last-Event-ID (a reconnecting browser) wins over `after`.
+
+    Once the client has seen the task's final event, answers 204, which tells a
+    browser's EventSource to stop reconnecting instead of waiting forever.
+    """
+    cursor = last_event_id if last_event_id is not None else after
+    ended = await has_ended(db, task_id, cursor)
+    await db.commit()
+    if ended:
+        raise HTTPException(status_code=204)
+    return cursor
+
+
 @router.get("/tasks/{task_id}/events", response_class=EventSourceResponse)
 async def stream_task_events(
     request: Request,
     task_id: Annotated[uuid.UUID, Depends(owned_task_id)],
-    after: Annotated[int, Query(ge=0)] = 0,
-    last_event_id: Annotated[int | None, Header(alias="Last-Event-ID", ge=0)] = None,
+    cursor: Annotated[int, Depends(stream_cursor)],
 ) -> AsyncIterator[ServerSentEvent]:
     """Events after the cursor, then live ones; ends after the task's final event.
 
-    A reconnecting browser sends Last-Event-ID, which wins over `after`. FastAPI
-    sends a `: ping` comment whenever the stream is idle for 15 seconds.
+    FastAPI sends a `: ping` comment whenever the stream is idle for 15 seconds.
     """
-    cursor = last_event_id if last_event_id is not None else after
     async with aclosing(follow_events(task_id, cursor, request.is_disconnected)) as stream:
         async for event in stream:
             yield ServerSentEvent(

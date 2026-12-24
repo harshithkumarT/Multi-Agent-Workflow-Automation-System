@@ -6,6 +6,8 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -182,6 +184,38 @@ async def test_emit_event_async_rejects_unknown_types(async_clients, db):
     async with async_session() as session:
         with pytest.raises(ValueError, match="unknown event type"):
             await events.emit_event_async(session, task.id, "nope")
+
+
+async def test_payload_values_are_stored_as_json_strings(async_clients, db):
+    task = new_task(db)
+    approval_id = uuid.uuid4()
+    decided_at = datetime(2026, 12, 25, 9, 30, tzinfo=UTC)
+    payload = {"approval_id": approval_id, "decided_at": decided_at, "cost": Decimal("0.0123")}
+
+    sync_id = events.emit_event(db, task.id, "approval.decided", payload=payload)
+    async with async_session() as session:
+        async_id = await events.emit_event_async(
+            session, task.id, "approval.decided", payload=payload
+        )
+
+    expected = {
+        "approval_id": str(approval_id),
+        "decided_at": "2026-12-25T09:30:00+00:00",
+        "cost": "0.0123",
+    }
+    with sync_session() as other:
+        assert other.get(TaskEvent, sync_id).payload == expected
+        assert other.get(TaskEvent, async_id).payload == expected
+
+
+def test_unserialisable_payload_is_rejected_and_nothing_is_written(db):
+    task = new_task(db)
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        events.emit_event(db, task.id, "tool.result", payload={"value": object()})
+    db.rollback()
+
+    assert db.scalar(select(func.count()).select_from(TaskEvent)) == 0
 
 
 async def test_cursor_reader_sees_every_event_once_with_concurrent_emitters(async_clients, db):
@@ -395,6 +429,75 @@ async def test_event_arrives_by_polling_when_publish_fails(live_server, owner, d
         later = await emit(task.id, "task.started")
         async with asyncio.timeout(3):
             assert (await next_event(stream))["id"] == str(later)
+
+
+async def test_events_arrive_by_polling_when_subscribe_fails(live_server, owner, db, monkeypatch):
+    _, token, user_id = owner
+    task = new_task(db, user_id)
+    events.emit_event(db, task.id, "task.created")
+    monkeypatch.setattr(redis.asyncio.client.PubSub, "subscribe", refuse_publish)
+
+    async with asyncio.timeout(10), open_stream(live_server, token, task.id) as r:
+        assert r.status_code == 200
+        stream = messages(r)
+        await next_event(stream)
+        later = await emit(task.id, "task.started")
+        async with asyncio.timeout(3):
+            assert (await next_event(stream))["id"] == str(later)
+
+
+async def test_finished_task_replays_everything_then_reconnect_gets_204(live_server, owner, db):
+    _, token, user_id = owner
+    task = new_task(db, user_id)
+    ids = [
+        events.emit_event(db, task.id, "task.created"),
+        events.emit_event(db, task.id, "task.started"),
+        events.emit_event(db, task.id, "task.completed"),
+    ]
+
+    async with asyncio.timeout(5), open_stream(live_server, token, task.id) as r:
+        assert r.status_code == 200
+        received = [m async for m in messages(r) if "id" in m]
+    assert [m["id"] for m in received] == [str(i) for i in ids]
+
+    # A browser's EventSource reconnects with the last id it saw; 204 tells it to stop.
+    for cursor in ({"headers": {"Last-Event-ID": str(ids[-1])}}, {"params": {"after": ids[-1]}}):
+        async with asyncio.timeout(2), open_stream(live_server, token, task.id, **cursor) as r:
+            assert r.status_code == 204
+            assert await r.aread() == b""
+
+
+async def test_cursor_past_the_terminal_event_gets_204(live_server, owner, db):
+    _, token, user_id = owner
+    task = new_task(db, user_id)
+    events.emit_event(db, task.id, "task.failed")
+    straggler = events.emit_event(db, task.id, "agent.completed")
+
+    async with (
+        asyncio.timeout(2),
+        open_stream(live_server, token, task.id, headers={"Last-Event-ID": str(straggler)}) as r,
+    ):
+        assert r.status_code == 204
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        {"headers": {"Last-Event-ID": "abc"}},
+        {"headers": {"Last-Event-ID": "-1"}},
+        {"params": {"after": "abc"}},
+        {"params": {"after": "-1"}},
+    ],
+)
+async def test_invalid_cursor_is_422(auth_client, db, cursor):
+    email = f"{uuid.uuid4()}@example.com"
+    user_client = await auth_client(email)
+    user_id = db.scalar(select(User.id).where(User.email == email))
+    task = new_task(db, user_id)
+
+    response = await user_client.get(f"/tasks/{task.id}/events", **cursor)
+
+    assert response.status_code == 422
 
 
 async def test_stream_ends_after_a_terminal_event(live_server, owner, db):
