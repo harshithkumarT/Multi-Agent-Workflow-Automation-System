@@ -50,7 +50,7 @@ const STATE_CLASS: Record<NodeState, string> = {
   idle: "border-line bg-canvas text-muted",
   active: "node-active border-accent bg-accent text-on-accent",
   done: "border-control bg-canvas text-ink",
-  waiting: "border-ink bg-canvas text-ink ring-1 ring-ink",
+  waiting: "border-accent bg-canvas text-ink ring-1 ring-accent",
   failed: "border-bad bg-canvas text-bad",
 };
 
@@ -196,7 +196,7 @@ export default function AgentGraph({ events }: { events: TaskEvent[] }) {
         const id = edgeId(spec.source, spec.target);
         const taken = graph.traversed.has(id);
         const current = id === graph.lastEdge && graph.nodes[spec.target] === "active";
-        const color = taken ? "var(--ink)" : "var(--control)";
+        const color = current ? "var(--accent)" : taken ? "var(--ink)" : "var(--control)";
         return {
           id,
           source: spec.source,

@@ -6,7 +6,7 @@ const QUIET = "text-muted";
 
 const STYLES: Record<TaskStatus, { label: string; glyph: string; className: string }> = {
   queued: { label: "Queued", glyph: "○", className: QUIET },
-  running: { label: "Running", glyph: "●", className: "font-medium text-ink" },
+  running: { label: "Running", glyph: "●", className: "font-medium text-accent" },
   awaiting_approval: {
     label: "Awaiting approval",
     glyph: "",

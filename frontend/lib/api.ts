@@ -15,11 +15,16 @@ import type {
 
 export const API_BASE = "/api";
 
-const AUTH_PAGES = ["/login", "/register"];
+/** The signed-out pages: no app top bar, no redirect on a 401, never a place to return to. */
+const PUBLIC_PAGES = ["/", "/login", "/register", "/forgot-password", "/reset-password"];
+
+export function isPublicPage(pathname: string): boolean {
+  return PUBLIC_PAGES.includes(pathname.replace(/(.)\/+$/, "$1"));
+}
 
 const STATUS_MESSAGES: Record<number, string> = {
   0: "Could not reach the server. Check your connection and try again.",
-  401: "Your session has ended. Log in again.",
+  401: "Your session has ended. Sign in again.",
   404: "Not found.",
   409: "This conflicts with the current state. Refresh and try again.",
   422: "Check the highlighted fields.",
@@ -79,7 +84,7 @@ type UnauthorizedHandler = () => void;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 
 /**
- * Sets what happens when a request outside the auth pages gets a 401: the root layout
+ * Sets what happens when a request outside the public pages gets a 401: the root layout
  * registers a client-side navigation to /login. Returns a function that unregisters it.
  */
 export function onUnauthorized(handler: UnauthorizedHandler): () => void {
@@ -89,8 +94,8 @@ export function onUnauthorized(handler: UnauthorizedHandler): () => void {
   };
 }
 
-function onAuthPage(): boolean {
-  return typeof window !== "undefined" && AUTH_PAGES.includes(window.location.pathname);
+function onPublicPage(): boolean {
+  return typeof window !== "undefined" && isPublicPage(window.location.pathname);
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -126,7 +131,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && !onAuthPage()) {
+    if (response.status === 401 && !onPublicPage()) {
       unauthorizedHandler?.();
     }
     throw errorFrom(response.status, body);
@@ -162,6 +167,19 @@ export const api = {
     request<User>("/auth/login", json("POST", { email, password })),
 
   logout: () => request<void>("/auth/logout", { method: "POST" }),
+
+  /** Succeeds whether or not the address has an account. */
+  forgotPassword: (email: string) =>
+    request<{ detail: string }>("/auth/password/forgot", json("POST", { email })),
+
+  resetPassword: (token: string, newPassword: string) =>
+    request<void>("/auth/password/reset", json("POST", { token, new_password: newPassword })),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<void>(
+      "/auth/password/change",
+      json("POST", { current_password: currentPassword, new_password: newPassword }),
+    ),
 
   me: (init?: RequestInit) => request<User>("/auth/me", init),
 
@@ -248,7 +266,7 @@ export function safeNextPath(next: string | null | undefined): string {
   if (origin !== NEXT_BASE || pathname.startsWith("//") || pathname.includes("\\")) {
     return DEFAULT_AFTER_LOGIN;
   }
-  if (AUTH_PAGES.includes(pathname)) return DEFAULT_AFTER_LOGIN;
+  if (isPublicPage(pathname)) return DEFAULT_AFTER_LOGIN;
   return `${pathname}${search}${hash}`;
 }
 

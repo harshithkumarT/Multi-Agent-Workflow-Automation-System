@@ -104,7 +104,7 @@ export default function TasksPage() {
             <button
               type="button"
               onClick={() => document.getElementById(PROMPT_FIELD_ID)?.focus()}
-              className="btn btn-secondary mt-6 text-ink"
+              className="btn btn-secondary mt-6"
             >
               Write your first task
             </button>

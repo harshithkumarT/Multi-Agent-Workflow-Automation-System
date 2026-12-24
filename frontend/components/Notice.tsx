@@ -36,7 +36,7 @@ export function ErrorNotice({
       <p>{errorMessage(error)}</p>
       {unauthenticated ? (
         <Link href="/login" className="btn underline">
-          Log in
+          Sign in
         </Link>
       ) : (
         onRetry && (

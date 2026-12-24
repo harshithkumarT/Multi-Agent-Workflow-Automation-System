@@ -1,31 +1,29 @@
 @import "tailwindcss";
 
-/* Design tokens. Black on white, or white on black, with neutral greys between; the only
-   hue is the red of failures and destructive actions. light-dark() picks the value from
-   color-scheme: the OS setting, unless the reader chose a theme (lib/theme.ts). Text
-   pairs meet WCAG AA in both themes. */
+/* Design tokens: charcoal surfaces and light text. Mint marks what is live, active or
+   needs the reader; teal is the primary button; red is only for errors and destructive
+   actions. All text pairs meet WCAG AA. */
 :root {
-  color-scheme: light dark;
-
-  --canvas: light-dark(#ffffff, #000000);
-  --subtle: light-dark(#f5f5f5, #171717); /* hover, code, callouts */
-  --ink: light-dark(#0a0a0a, #fafafa);
-  --muted: light-dark(#666666, #a1a1a1);
-  --line: light-dark(#e5e5e5, #2a2a2a); /* hairlines */
-  --control: light-dark(#8c8c8c, #6e6e6e); /* input and button borders: at least 3:1 */
-
-  /* The accent is the inverse of the page: primary actions and whatever is live. */
-  --accent: light-dark(#000000, #ffffff);
-  --accent-hover: light-dark(#333333, #d4d4d4);
-  --on-accent: light-dark(#ffffff, #000000);
-
-  --bad: light-dark(#b3261e, #f2938c);
-}
-:root[data-theme="light"] {
-  color-scheme: light;
-}
-:root[data-theme="dark"] {
   color-scheme: dark;
+
+  --canvas: #232323;
+  --subtle: #2e2e2e; /* inputs, hover, code, callouts */
+  --ink: #ededed;
+  --muted: #a6a6a6;
+  --line: #3a3a3a; /* hairlines */
+  --control: #5c5c5c; /* input and button borders */
+
+  --accent: #34d8a6;
+  --on-accent: #0b1f18;
+  --primary: #1f5a6b;
+  --primary-hover: #286f83;
+  --link: #74b7c9;
+
+  --bad: #ff8078;
+
+  /* The public home page is darker than the app. */
+  --home: #0f1214;
+  --home-bar: #161718;
 }
 
 @theme inline {
@@ -36,11 +34,12 @@
   --color-line: var(--line);
   --color-control: var(--control);
   --color-accent: var(--accent);
-  --color-accent-hover: var(--accent-hover);
   --color-on-accent: var(--on-accent);
+  --color-primary: var(--primary);
+  --color-link: var(--link);
   --color-bad: var(--bad);
 
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, monospace;
 }
 
@@ -101,18 +100,34 @@
     transition:
       background-color 160ms ease,
       border-color 160ms ease,
-      color 160ms ease;
+      color 160ms ease,
+      transform 100ms ease;
+  }
+  .btn-light {
+    background: #ffffff;
+    color: var(--primary);
+    font-weight: 600;
+  }
+  .btn-light:hover {
+    background: #e4eaec;
+  }
+  .btn-light:active,
+  .btn-primary:active:not(:disabled, [aria-disabled="true"]) {
+    transform: scale(0.98);
+  }
+  .btn[aria-disabled="true"] {
+    cursor: progress;
   }
   .btn:disabled {
     cursor: not-allowed;
     opacity: 0.55;
   }
   .btn-primary {
-    background: var(--accent);
-    color: var(--on-accent);
+    background: var(--primary);
+    color: #ffffff;
   }
-  .btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
+  .btn-primary:hover:not(:disabled, [aria-disabled="true"]) {
+    background: var(--primary-hover);
   }
   .btn-secondary {
     border-color: var(--control);
@@ -150,11 +165,13 @@
     width: 100%;
     min-height: 2.75rem;
     border: 1px solid var(--control);
-    border-radius: 0.5rem;
-    background: transparent;
+    border-radius: 0.625rem;
+    background: var(--subtle);
     padding: 0.5rem 0.875rem;
     color: var(--ink);
-    transition: border-color 160ms ease;
+    transition:
+      border-color 150ms ease,
+      box-shadow 150ms ease;
   }
   .field::placeholder {
     color: var(--muted);
@@ -162,10 +179,46 @@
   }
   .field:focus-visible {
     border-color: var(--accent);
-    outline-offset: 0;
+    box-shadow: 0 0 0 1px var(--accent);
+    outline-color: transparent; /* still drawn in forced-colors mode */
   }
   .field[aria-invalid="true"] {
     border-color: var(--bad);
+  }
+  .field[aria-invalid="true"]:focus-visible {
+    box-shadow: 0 0 0 1px var(--bad);
+  }
+  /* The signed-out forms are larger than those inside the app. */
+  .auth-form .field {
+    min-height: 3.25rem;
+    padding-inline: 1rem;
+  }
+  .auth-form .field-label {
+    margin-bottom: 0.375rem;
+    font-size: 1.0625rem;
+    font-weight: 600;
+  }
+  .auth-form .field-note {
+    margin-bottom: 0.375rem;
+  }
+  .auth-form .btn {
+    min-height: 3.25rem;
+    width: 100%;
+    border-radius: 0.625rem;
+    font-size: 1.0625rem;
+    font-weight: 700;
+  }
+  /* The line under a password form's field. Its height is always kept, so nothing moves when
+     a message appears. */
+  .field-note {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.75rem;
+    min-height: 1.3125rem;
+    margin-top: 0.375rem;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--muted);
   }
   .field-hint,
   .field-error {
@@ -266,6 +319,10 @@
   .event-in {
     animation: event-in 200ms ease-out;
   }
+  /* Signed-out pages arrive piece by piece; --i is the piece's place in line. */
+  .rise {
+    animation: rise 360ms ease-out calc(var(--i, 0) * 50ms) backwards;
+  }
 }
 
 /* The agent graph sits directly on the page and follows its theme. Unlayered, because
@@ -291,10 +348,31 @@
   }
 }
 
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* Moving between signed-out pages: the old form fades out, then the new one in. */
+::view-transition {
+  pointer-events: none;
+}
+::view-transition-old(.auth-swap) {
+  animation: 120ms ease-in both event-in reverse;
+}
+::view-transition-new(.auth-swap) {
+  animation: 200ms ease-out 80ms both event-in;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   ::before,
-  ::after {
+  ::after,
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
     animation: none !important;
     transition: none !important;
   }
