@@ -22,6 +22,7 @@ from app.llm import (
     LLMAuthError,
     LLMNotConfigured,
     LLMOutputError,
+    LLMRequestTooLarge,
     ToolCall,
     ToolSpec,
     ToolTurn,
@@ -358,6 +359,75 @@ def test_a_rejected_groq_key_is_an_auth_error(db, task, settings, status):
     assert isinstance(caught.value.__cause__, groq.APIStatusError)
 
 
+# --- Requests over the provider's size limit ---
+
+TOO_LARGE = (
+    "The request was too large for the AI provider's plan limit. Use a provider or plan with a "
+    "higher token limit (Gemini works on the free tier), or shorten the request."
+)
+GROQ_TPM = "Request too large for model `m` on tokens per minute (TPM): Limit 8000, Requested 8410"
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "code"),
+    [
+        (413, GROQ_TPM, "rate_limit_exceeded"),
+        (429, GROQ_TPM, "rate_limit_exceeded"),  # waiting never makes it fit
+        (400, "Please reduce the length of the messages or completion.", None),
+    ],
+)
+def test_groq_too_large_is_deterministic(db, task, settings, status, message, code):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        body = {"error": {"message": message, "type": "tokens", "code": code}}
+        return httpx.Response(status, json=body)
+
+    llm = GroqLLM(
+        settings.model_copy(update={"groq_api_key": "k"}),
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with pytest.raises(LLMRequestTooLarge) as caught:
+        llm.complete(agent="researcher", task_id=task.id, system="s", user="u")
+
+    assert not isinstance(caught.value, runner.RETRYABLE_ERRORS)
+    assert isinstance(caught.value, runner.DETERMINISTIC_ERRORS)
+    assert runner.user_error_message(caught.value) == TOO_LARGE
+    assert len(llm_calls(db, task)) == 1
+    if status == 413:
+        assert len(requests) == 1
+
+
+def test_an_ordinary_groq_rate_limit_is_still_retryable(db, task, settings):
+    body = {"error": {"message": "Rate limit reached for model `m` on tokens per minute"}}
+    llm = GroqLLM(
+        settings.model_copy(update={"groq_api_key": "k"}),
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(429, json=body))
+        ),
+    )
+    with pytest.raises(groq.RateLimitError):
+        llm.complete(agent="researcher", task_id=task.id, system="s", user="u")
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (400, "The input token count (2) exceeds the maximum number of tokens allowed (1)."),
+        (413, "Request payload size exceeds the limit."),
+    ],
+)
+def test_gemini_too_large_is_deterministic(db, task, settings, status, message):
+    error = {"error": {"code": status, "message": message, "status": "INVALID_ARGUMENT"}}
+    stub = StubGemini(httpx.Response(status, json=error))
+
+    with pytest.raises(LLMRequestTooLarge):
+        stub.llm(settings).complete(agent="researcher", task_id=task.id, system="s", user="u")
+    assert len(stub.requests) == 1
+
+
 # --- Choosing the provider ---
 
 
@@ -413,6 +483,7 @@ def test_get_llm_without_a_key_raises_not_configured(configure):
     [
         (None, NOT_CONFIGURED),  # no key at all
         (LLMAuthError("401 from the provider"), KEY_REJECTED),
+        (LLMRequestTooLarge("413 from the provider"), TOO_LARGE),
     ],
 )
 def test_a_configuration_error_fails_the_task_without_retries(
@@ -468,3 +539,21 @@ def test_the_worker_warns_once_at_startup_without_a_key(configure, caplog):
     configure(gemini_api_key="test-key")
     worker_init.send(sender=None)
     assert "No AI provider key" not in caplog.text
+
+
+def test_the_worker_warns_when_auto_has_two_keys(configure, caplog):
+    from celery.signals import worker_init
+
+    def warnings() -> list[str]:
+        caplog.clear()
+        worker_init.send(sender=None)
+        return [r.getMessage() for r in caplog.records if "LLM_PROVIDER" in r.getMessage()]
+
+    configure(groq_api_key="g", gemini_api_key="m")
+    [warning] = warnings()
+    assert "README.md" in warning and "\n" not in warning
+
+    configure(llm_provider="groq")
+    assert warnings() == []
+    configure(llm_provider="auto", gemini_api_key="")
+    assert warnings() == []

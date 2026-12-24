@@ -18,6 +18,7 @@ import httpx
 import httpx2
 from google.genai import errors as genai_errors
 from langchain_core.exceptions import (
+    ContextOverflowError,
     ModelAuthenticationError,
     ModelConnectionError,
     ModelPermissionDeniedError,
@@ -70,6 +71,10 @@ class LLMNotConfigured(Exception):
 
 class LLMAuthError(Exception):
     """The provider rejected the API key, or the key may not use the model."""
+
+
+class LLMRequestTooLarge(Exception):
+    """The request exceeds the model's context or the plan's per-minute token limit."""
 
 
 @dataclass(frozen=True)
@@ -226,7 +231,7 @@ class ChatModelLLM:
         )
 
     def _translate(self, error: Exception) -> Exception:
-        """The error to raise for a failed provider call: LLMAuthError, or `error`."""
+        """The error to raise for a failed call: one of this module's, or `error` itself."""
         return error
 
     def complete(self, *, agent: str, task_id: uuid.UUID, system: str, user: str) -> str:
@@ -361,6 +366,13 @@ class GroqLLM(ChatModelLLM):
     def _translate(self, error: Exception) -> Exception:
         if isinstance(error, groq.AuthenticationError | groq.PermissionDeniedError):
             return LLMAuthError(f"Groq rejected the API key ({error.status_code})")
+        if isinstance(error, ContextOverflowError) or (
+            isinstance(error, groq.APIStatusError)
+            # A request above the per-minute token limit never fits, however long the
+            # wait, so it is not an ordinary rate limit even when it is sent as a 429.
+            and (error.status_code == 413 or "request too large" in str(error).lower())
+        ):
+            return LLMRequestTooLarge(f"Groq refused the request as too large: {error}")
         return error
 
 
@@ -397,6 +409,9 @@ class GeminiLLM(ChatModelLLM):
             "API_KEY_INVALID" in {detail.get("reason") for detail in gemini_error_details(error)}
         ):
             return LLMAuthError("Gemini rejected the API key")
+        source = gemini_api_error(error)
+        if isinstance(error, ContextOverflowError) or (source is not None and source.code == 413):
+            return LLMRequestTooLarge(f"Gemini refused the request as too large: {error}")
         if isinstance(error, httpx.TransportError | httpx2.TransportError):
             return ModelConnectionError(f"could not reach Gemini: {type(error).__name__}")
         return error
@@ -415,11 +430,17 @@ def provider_error_code(error: Exception) -> str | None:
     return detail.get("code") if isinstance(detail, dict) else None
 
 
+def gemini_api_error(error: BaseException) -> genai_errors.APIError | None:
+    """The Google SDK's error, which holds the status and body, behind `error`."""
+    # langchain raises its own class from the SDK's error.
+    source = error if isinstance(error, genai_errors.APIError) else error.__cause__
+    return source if isinstance(source, genai_errors.APIError) else None
+
+
 def gemini_error_details(error: BaseException) -> list[dict[str, Any]]:
     """The `error.details` entries of a Gemini API error (ErrorInfo, RetryInfo, ...)."""
-    # langchain raises its own class from the SDK's error, which holds the body.
-    source = error if isinstance(error, genai_errors.APIError) else error.__cause__
-    if not isinstance(source, genai_errors.APIError) or not isinstance(source.details, dict):
+    source = gemini_api_error(error)
+    if source is None or not isinstance(source.details, dict):
         return []
     body = source.details.get("error", source.details)
     details = body.get("details") if isinstance(body, dict) else None

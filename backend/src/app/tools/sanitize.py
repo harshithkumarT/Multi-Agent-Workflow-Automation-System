@@ -67,6 +67,11 @@ BLOCK_ELEMENTS = (
 )
 ZERO = re.compile(r"(0+\.?0*|\.0+)(px|em|rem|pt|%)?")
 ENVELOPE_TAG = re.compile(r"<\s*/?\s*untrusted[_-]content\b[^>]*>", re.IGNORECASE)
+ENVELOPE = re.compile(
+    r'(<untrusted_content source="[^"]*">\n)(.*)(\n</untrusted_content>)', re.DOTALL
+)
+TRUNCATED = "[truncated]"
+MAX_SOURCE_CHARS = 500
 CSS_COMMENT = re.compile(r"/\*.*?(\*/|$)", re.DOTALL)
 # A CSS escape: up to six hex digits and one optional whitespace, or any other character.
 CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))", re.DOTALL)
@@ -121,14 +126,14 @@ def visible_text(markup: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def wrap_untrusted(source: str, text: str) -> str:
+def wrap_untrusted(source: str, text: str, max_chars: int | None = None) -> str:
     """Wrap tool output so the model can tell where untrusted content ends.
 
     The text is NFKC-normalised and stripped of invisible format characters first,
     so look-alike tags (full-width brackets, zero-width characters inside the tag
     name) are recognised. Envelope tags are then removed until none remain, so
     fragments that join up after one removal ("</untrusted_</untrusted_content>content>")
-    are caught too.
+    are caught too. `max_chars` cuts the cleaned text, which normalising can lengthen.
     """
     text = "".join(
         char for char in unicodedata.normalize("NFKC", text) if unicodedata.category(char) != "Cf"
@@ -139,6 +144,19 @@ def wrap_untrusted(source: str, text: str) -> str:
             break
         text = cleaned
     return (
-        f'<untrusted_content source="{html.escape(source, quote=True)}">\n'
-        f"{text}\n</untrusted_content>"
+        f'<untrusted_content source="{html.escape(source[:MAX_SOURCE_CHARS], quote=True)}">\n'
+        f"{text[:max_chars]}\n</untrusted_content>"
     )
+
+
+def shorten_untrusted(content: str, chars: int) -> str:
+    """`content` with its text cut to `chars` characters and a marker, inside its envelope.
+
+    Text without an envelope (a TOOL_ERROR) is cut the same way. Text that would not
+    get shorter is returned as it is, so shortening twice changes nothing.
+    """
+    envelope = ENVELOPE.fullmatch(content)
+    opening, text, closing = envelope.groups() if envelope else ("", content, "")
+    if len(text) <= chars + len(TRUNCATED) + 1:
+        return content
+    return f"{opening}{text[:chars]}\n{TRUNCATED}{closing}"

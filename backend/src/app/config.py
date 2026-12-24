@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     # Who runs the agents. auto: Groq if its key is set, else Gemini.
     llm_provider: Literal["auto", "groq", "gemini"] = "auto"
+    # Characters of tool results one researcher request may carry; the oldest results
+    # are shortened beyond it. Per result, the text kept from a page or a search.
+    llm_context_char_budget: int = Field(60_000, ge=6_000)
+    tool_result_max_chars: int = Field(8_000, ge=500)
     tavily_api_key: str = Field("", repr=False)
 
     smtp_host: str = "localhost"

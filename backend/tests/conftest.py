@@ -22,6 +22,8 @@ os.environ.update(
     GEMINI_API_KEY="",
     GEMINI_MODEL="gemini-3.5-flash-lite",
     LLM_PROVIDER="auto",
+    LLM_CONTEXT_CHAR_BUDGET="60000",
+    TOOL_RESULT_MAX_CHARS="8000",
     TAVILY_API_KEY="",
     SMTP_HOST=os.environ.get("TEST_SMTP_HOST", "localhost"),
     SMTP_PORT="1025",

@@ -7,6 +7,7 @@ can carry on. Successful output is always wrapped as untrusted content.
 from collections.abc import Callable
 from typing import Any
 
+from app.config import get_settings
 from app.llm import ToolSpec
 from app.tools.errors import ToolError
 from app.tools.fetch import fetch_page
@@ -35,7 +36,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="fetch_page",
-        description="Fetch a public web page and return its visible text (first 8000 characters).",
+        description="Fetch a public web page and return its visible text (long pages are cut).",
         parameters={
             "type": "object",
             "properties": {"url": {"type": "string", "description": "An http or https URL."}},
@@ -52,6 +53,10 @@ def string_argument(arguments: dict[str, Any], name: str) -> str:
     return value
 
 
+def wrap_result(source: str, text: str) -> str:
+    return wrap_untrusted(source, text, max_chars=get_settings().tool_result_max_chars)
+
+
 def run_web_search(arguments: dict[str, Any]) -> str:
     query = string_argument(arguments, "query")
     try:
@@ -60,12 +65,12 @@ def run_web_search(arguments: dict[str, Any]) -> str:
         raise ToolError("argument 'max_results' must be an integer") from None
     results = web_search(query, max_results=max_results)
     listing = "\n\n".join(f"{r.title}\n{r.url}\n{r.snippet}" for r in results)
-    return wrap_untrusted(f"web_search: {query}", listing or "No results.")
+    return wrap_result(f"web_search: {query}", listing or "No results.")
 
 
 def run_fetch_page(arguments: dict[str, Any]) -> str:
     url = string_argument(arguments, "url")
-    return wrap_untrusted(url, fetch_page(url))
+    return wrap_result(url, fetch_page(url))
 
 
 RUNNERS: dict[str, Callable[[dict[str, Any]], str]] = {

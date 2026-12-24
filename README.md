@@ -77,7 +77,8 @@ Requirements: Docker with Compose v2.24 or newer.
    `LLM_PROVIDER` picks who runs the agents: `auto` (the default) uses Groq when
    `GROQ_API_KEY` is set and Gemini otherwise; `groq` or `gemini` forces one. The models
    are `GROQ_MODEL` (default `openai/gpt-oss-120b`) and `GEMINI_MODEL` (default
-   `gemini-3.5-flash-lite`).
+   `gemini-3.5-flash-lite`). On free tiers, set `LLM_PROVIDER=gemini`: see
+   [Choosing the LLM provider](#choosing-the-llm-provider).
 
    The Compose stack runs with `APP_ENV=production`, which refuses to start the
    backend with a JWT secret shorter than 32 characters or the development default.
@@ -172,6 +173,28 @@ pooled connections, plus one per running segment for its task lock and checkpoin
 so the stack can open up to about 70 at peak. Keep that under your plan's connection
 limit (or lower `--concurrency`).
 
+## Choosing the LLM provider
+
+**On free tiers, set `LLM_PROVIDER=gemini` in `backend/.env`.** `auto` prefers Groq when
+both keys are set, and Groq's free tier (about 8,000 tokens per minute) is too small for
+research tasks: the researcher's requests grow with every page it reads. The worker logs
+a warning at startup when `auto` finds both keys.
+
+To run on Groq's free tier anyway, make the requests smaller:
+
+```sh
+LLM_CONTEXT_CHAR_BUDGET=12000
+TOOL_RESULT_MAX_CHARS=2000
+```
+
+- `TOOL_RESULT_MAX_CHARS` (default 8000) is what is kept of each page or search.
+- `LLM_CONTEXT_CHAR_BUDGET` (default 60000) limits all tool results in one request.
+  Beyond it, the oldest results are cut to their first 600 characters.
+
+The limit is per minute, so tasks on that tier still pause for rate limits, and the
+agents see less of each source. A request the provider refuses as too large is not
+retried; the task fails and says so.
+
 ## Local development
 
 All backend commands run from `backend/` with uv. On the original development
@@ -231,6 +254,8 @@ Provider hiccups: a rate limit (429) or server error (5xx) from Groq or Gemini i
 retried like a dropped connection, waiting for the delay the provider asks for (up to
 60 s) or the usual backoff; after 3 retries the task fails with "The AI provider is
 busy". A rejected or missing API key is not retried: the task fails at once and says so.
+A retried research pass reuses the results of identical tool calls the task made in the
+last hour (kept in Redis), so it does not pay for the same search twice.
 
 Safety under redelivery: jobs are acknowledged late (`task_acks_late`, prefetch 1), so
 a crashed worker's job is delivered again. A session-level Postgres advisory lock per

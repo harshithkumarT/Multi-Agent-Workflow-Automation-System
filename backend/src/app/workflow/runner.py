@@ -45,6 +45,7 @@ from app.llm import (
     LLMAuthError,
     LLMNotConfigured,
     LLMOutputError,
+    LLMRequestTooLarge,
 )
 from app.logging import bind
 from app.mailer import MailError, MailRejected
@@ -92,6 +93,7 @@ DETERMINISTIC_ERRORS: tuple[type[Exception], ...] = (
     LLMOutputError,
     LLMNotConfigured,
     LLMAuthError,
+    LLMRequestTooLarge,
     MailRejected,
     ResearchFailed,
     ApprovalMissing,
@@ -116,6 +118,10 @@ USER_ERROR_MESSAGES = {
     "LLMOutputError": "The AI model returned output in an unexpected format, even after a retry.",
     "LLMNotConfigured": LLM_NOT_CONFIGURED_MESSAGE,
     "LLMAuthError": "The AI provider rejected the API key. Check it in backend/.env.",
+    "LLMRequestTooLarge": (
+        "The request was too large for the AI provider's plan limit. Use a provider or plan "
+        "with a higher token limit (Gemini works on the free tier), or shorten the request."
+    ),
     "MailError": "The email could not be sent because the mail server was unavailable.",
     "MailRejected": (
         "The mail server refused the email (for example, the recipient address does not "

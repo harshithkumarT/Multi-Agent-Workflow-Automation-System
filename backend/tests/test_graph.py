@@ -481,9 +481,12 @@ def test_sources_accumulate_across_passes(run, tool_results):
             wrap_untrusted("q", "second https://two.dev https://one.dev"),
         ]
     )
+    # An identical search would reuse the first pass's result.
+    other = ToolCall(id="call-2", name="web_search", arguments={"query": "something else"})
+    findings = [ToolTurn(text="Both are frameworks.")]
     graph, config, _llm, state = run(
         happy_script(
-            researcher=research_turns() + research_turns(),
+            researcher=[*research_turns(), ToolTurn(text=None, tool_calls=[other]), *findings],
             reviewer=[revise(), APPROVE],
         )
     )

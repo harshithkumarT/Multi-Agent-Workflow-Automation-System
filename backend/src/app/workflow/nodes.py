@@ -6,20 +6,25 @@ but sends nothing. Events are written in short transactions of their own, never 
 an LLM call is in flight.
 """
 
+import hashlib
 import json
+import logging
 import re
 import uuid
 from typing import Any, Literal
 
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
+from app.config import get_settings
 from app.db import sync_session
 from app.events import emit_event
 from app.llm import get_llm
 from app.memory import get_memory_store
+from app.redis_client import get_sync_redis
 from app.tools import TOOL_SPECS, run_tool
-from app.tools.sanitize import ENVELOPE_TAG, wrap_untrusted
+from app.tools.sanitize import ENVELOPE_TAG, shorten_untrusted, wrap_untrusted
 from app.workflow import prompts
 from app.workflow.state import WorkflowState
 
@@ -48,7 +53,12 @@ MAX_TOOL_CALLS_PER_PASS = 6
 TOOL_ERROR_PREFIX = "TOOL_ERROR:"
 EVENT_TEXT_CHARS = 500  # longest model- or web-written text in an event payload
 MAX_SOURCES = 20
+COMPACTED_RESULT_CHARS = 600  # what an old tool result keeps once the budget is spent
+TOOL_RESULT_TTL_SECONDS = 60 * 60
 URL = re.compile(r"https?://[^\s<>\"')\]]+")
+
+
+logger = logging.getLogger(__name__)
 
 
 class ResearchFailed(Exception):
@@ -124,6 +134,50 @@ def sources_from(name: str, arguments: dict, result: str) -> list[str]:
     return URL.findall(ENVELOPE_TAG.sub("", result))
 
 
+def compact_tool_results(messages: list[dict], budget: int) -> None:
+    """Shorten the oldest tool results, in place, until all of them fit `budget` characters.
+
+    Only their text changes, so every tool call keeps its answer. The newest result is
+    shortened last: the model has not used it yet.
+    """
+    total = sum(len(m["content"]) for m in messages if m["role"] == "tool")
+    for index, message in enumerate(messages):
+        if total <= budget:
+            return
+        if message["role"] == "tool":
+            content = shorten_untrusted(message["content"], COMPACTED_RESULT_CHARS)
+            total -= len(message["content"]) - len(content)
+            messages[index] = {**message, "content": content}
+
+
+def tool_result_key(task_id: str, name: str, arguments: dict) -> str:
+    call = json.dumps([name, arguments], sort_keys=True, default=str)
+    return f"tool-result:{task_id}:{hashlib.sha256(call.encode()).hexdigest()}"
+
+
+def run_tool_once(task_id: str, name: str, arguments: dict) -> str:
+    """run_tool, reusing the result of an identical call by the same task in the last hour.
+
+    A retried job re-runs the whole researcher node, and searches cost money. Failures
+    are not kept, and without Redis the tool simply runs.
+    """
+    key = tool_result_key(task_id, name, arguments)
+    try:
+        kept = get_sync_redis().get(key)
+    except RedisError:
+        logger.warning("could not look up a kept tool result", exc_info=True)
+        kept = None
+    if kept is not None:
+        return kept.decode()
+    result = run_tool(name, arguments)
+    if not result.startswith(TOOL_ERROR_PREFIX):
+        try:
+            get_sync_redis().set(key, result, ex=TOOL_RESULT_TTL_SECONDS)
+        except RedisError:
+            logger.warning("could not keep a tool result", exc_info=True)
+    return result
+
+
 def researcher(state: WorkflowState) -> dict:
     emit(state, "agent.started", "researcher", {"pass": state["revision_count"] + 1})
     llm = get_llm()
@@ -135,6 +189,7 @@ def researcher(state: WorkflowState) -> dict:
     sources: list[str] = []
 
     def next_turn():
+        compact_tool_results(messages, get_settings().llm_context_char_budget)
         return llm.with_tools(
             agent="researcher",
             task_id=task_id,
@@ -172,7 +227,7 @@ def researcher(state: WorkflowState) -> dict:
                         "arguments": json.dumps(call.arguments, default=str)[:EVENT_TEXT_CHARS],
                     },
                 )
-                result = run_tool(call.name, call.arguments)
+                result = run_tool_once(state["task_id"], call.name, call.arguments)
                 emit(
                     state,
                     "tool.result",

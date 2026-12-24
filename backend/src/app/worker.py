@@ -357,9 +357,15 @@ def _prepare_database(**_: object) -> None:
 
 
 @worker_init.connect
-def _warn_without_llm_key(**_: object) -> None:
+def _warn_about_llm_settings(**_: object) -> None:
+    settings = get_settings()
     if not llm_configured():
         logger.warning("%s Until then every task fails.", LLM_NOT_CONFIGURED_MESSAGE)
+    elif settings.llm_provider == "auto" and settings.groq_api_key and settings.gemini_api_key:
+        logger.warning(
+            "Both LLM keys are set, so LLM_PROVIDER=auto uses Groq, whose free tier is too "
+            "small for research tasks; see 'Choosing the LLM provider' in README.md"
+        )
 
 
 @worker_process_init.connect
