@@ -3,6 +3,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
+import groq
 import httpx
 import pytest
 from pydantic import BaseModel
@@ -115,7 +116,7 @@ def test_complete_records_one_call_and_updates_task_totals(db, task, settings):
     [call] = llm_calls(db, task)
     assert (call.agent, call.model) == ("planner", MODEL)
     assert (call.input_tokens, call.output_tokens) == (1200, 345)
-    assert call.cost_usd == expected_cost(1200, 345)
+    assert call.cost_usd == expected_cost(1200, 345) == Decimal("0.00098055")
     assert call.latency_ms >= 0
     db.refresh(task)
     assert (task.total_input_tokens, task.total_output_tokens) == (1200, 345)
@@ -221,6 +222,9 @@ def test_structured_treats_provider_json_validation_failure_as_invalid_output(db
 
     assert plan.steps == ["a"]
     assert len(stub.requests) == 2
+    # The rejected generation was still a provider call: it gets a row too.
+    usage = sorted((c.input_tokens, c.output_tokens) for c in llm_calls(db, task))
+    assert usage == [(0, 0), (120, 30)]
 
 
 def test_with_tools_returns_tool_calls_and_sends_tool_history(db, task, settings):
@@ -315,6 +319,129 @@ def test_fake_llm_raises_scripted_exceptions_and_mirrors_structured_retry():
     ) == Plan(steps=["ok"])
     with pytest.raises(LLMOutputError):
         fake.structured(agent="planner", task_id=task_id, system="s", user="u", schema=Plan)
+
+
+def test_groq_client_uses_a_60_second_timeout_and_two_retries(settings):
+    llm = StubGroq().llm(settings)
+    assert llm._chat.request_timeout == 60
+    assert llm._chat.max_retries == 2
+
+
+def test_complete_returns_a_plain_str(db, task, settings):
+    text = (
+        StubGroq(completion("hi"))
+        .llm(settings)
+        .complete(agent="writer", task_id=task.id, system="s", user="u")
+    )
+    assert type(text) is str
+
+
+def test_failed_provider_call_records_a_zero_token_row_and_reraises(db, task, settings):
+    stub = StubGroq(httpx.Response(401, json={"error": {"message": "bad key"}}))
+
+    with pytest.raises(groq.AuthenticationError):
+        stub.llm(settings).complete(agent="writer", task_id=task.id, system="s", user="u")
+
+    [call] = llm_calls(db, task)
+    assert (call.agent, call.input_tokens, call.output_tokens, call.cost_usd) == ("writer", 0, 0, 0)
+    assert call.latency_ms >= 0
+
+
+def test_a_recording_failure_does_not_mask_the_provider_error(settings, caplog):
+    # No such task: inserting the failure row violates the foreign key.
+    stub = StubGroq(httpx.Response(401, json={"error": {"message": "bad key"}}))
+
+    with pytest.raises(groq.AuthenticationError):
+        stub.llm(settings).complete(agent="writer", task_id=uuid.uuid4(), system="s", user="u")
+    assert "could not record failed LLM call" in caplog.text
+
+
+SEARCH_SPEC = ToolSpec(
+    name="web_search",
+    description="Search the web",
+    parameters={"type": "object", "properties": {"query": {"type": "string"}}},
+)
+
+
+def tool_completion(arguments: str) -> dict:
+    return completion(
+        None,
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": arguments},
+            }
+        ],
+    )
+
+
+TOOL_USE_FAILED = httpx.Response(
+    400,
+    json={
+        "error": {
+            "message": "Failed to call a function.",
+            "type": "invalid_request_error",
+            "code": "tool_use_failed",
+            "failed_generation": "<function=web_search>{query:",
+        }
+    },
+)
+
+
+def call_tools(stub: StubGroq, settings, task: Task) -> ToolTurn:
+    return stub.llm(settings).with_tools(
+        agent="researcher",
+        task_id=task.id,
+        system="research",
+        messages=[{"role": "user", "content": "go"}],
+        tools=[SEARCH_SPEC],
+    )
+
+
+def test_with_tools_retries_malformed_arguments_once_then_succeeds(db, task, settings):
+    stub = StubGroq(tool_completion('{"query": '), tool_completion('{"query": "ok"}'))
+
+    turn = call_tools(stub, settings, task)
+
+    assert turn.tool_calls == [ToolCall(id="call_1", name="web_search", arguments={"query": "ok"})]
+    assert len(stub.requests) == 2
+    assert stub.requests[1]["messages"][-1]["role"] == "user"
+    assert len(llm_calls(db, task)) == 2
+
+
+def test_with_tools_raises_after_malformed_arguments_twice(db, task, settings):
+    stub = StubGroq(tool_completion("not json"), tool_completion('{"query": '))
+
+    with pytest.raises(LLMOutputError):
+        call_tools(stub, settings, task)
+    assert len(llm_calls(db, task)) == 2
+
+
+def test_with_tools_treats_tool_use_failed_as_invalid_output(db, task, settings):
+    stub = StubGroq(TOOL_USE_FAILED, tool_completion('{"query": "ok"}'))
+    assert call_tools(stub, settings, task).tool_calls[0].arguments == {"query": "ok"}
+
+    stub = StubGroq(TOOL_USE_FAILED, TOOL_USE_FAILED)
+    with pytest.raises(LLMOutputError):
+        call_tools(stub, settings, task)
+    assert len(llm_calls(db, task)) == 4
+
+
+def test_fake_llm_with_tools_validates_history_and_normalises_empty_text():
+    fake = FakeLLM({"researcher": [ToolTurn(text="", tool_calls=[]), ToolTurn(text="x")]})
+    task_id = uuid.uuid4()
+
+    turn = fake.with_tools(agent="researcher", task_id=task_id, system="s", messages=[], tools=[])
+    assert turn.text is None
+    with pytest.raises(ValueError, match="role"):
+        fake.with_tools(
+            agent="researcher",
+            task_id=task_id,
+            system="s",
+            messages=[{"role": "wizard", "content": "x"}],
+            tools=[],
+        )
 
 
 def test_fake_llm_fails_loudly_when_the_script_runs_out():

@@ -8,7 +8,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import lru_cache
 from typing import Any, Protocol
@@ -153,6 +153,14 @@ def retry_message(error: Exception) -> str:
     )
 
 
+def tool_retry_message(error: Exception | str | None) -> str:
+    return (
+        "Your previous tool call was malformed. "
+        f"Error:\n{error}\nCall the tool again with arguments that are a valid JSON object "
+        "matching its parameters."
+    )
+
+
 def parse_structured[T: BaseModel](raw: str | dict | BaseModel, schema: type[T]) -> T:
     """Validate a model answer; raises pydantic.ValidationError (bad JSON included)."""
     if isinstance(raw, schema):
@@ -181,7 +189,7 @@ class GroqLLM:
         reply = self._invoke(
             self._chat, agent, task_id, [SystemMessage(system), HumanMessage(user)]
         )
-        return reply.text
+        return str(reply.text)
 
     def structured[T: BaseModel](
         self, *, agent: str, task_id: uuid.UUID, system: str, user: str, schema: type[T]
@@ -196,15 +204,16 @@ class GroqLLM:
                 reply = self._invoke(self._json_chat, agent, task_id, messages)
             except groq.BadRequestError as error:
                 # In JSON mode Groq rejects output that is not valid JSON itself.
-                if not is_json_validation_failure(error):
+                if provider_error_code(error) != "json_validate_failed":
                     raise
                 last_error = error
                 continue
+            answer = str(reply.text)
             try:
-                return parse_structured(reply.text, schema)
+                return parse_structured(answer, schema)
             except ValidationError as error:
                 last_error = error
-                messages = [*messages, AIMessage(reply.text), HumanMessage(retry_message(error))]
+                messages = [*messages, AIMessage(answer), HumanMessage(retry_message(error))]
         raise LLMOutputError(
             f"{agent}: output did not match {schema.__name__} after a retry: {last_error}"
         ) from last_error
@@ -219,15 +228,32 @@ class GroqLLM:
         tools: list[ToolSpec],
     ) -> ToolTurn:
         chat = self._chat.bind_tools([openai_tool(spec) for spec in tools])
-        reply = self._invoke(
-            chat, agent, task_id, [SystemMessage(system), *map(to_langchain, messages)]
-        )
-        return ToolTurn(
-            text=reply.text or None,
-            tool_calls=[
-                ToolCall(id=call["id"] or "", name=call["name"], arguments=call["args"])
-                for call in reply.tool_calls
-            ],
+        conversation = [SystemMessage(system), *map(to_langchain, messages)]
+        last_error: Exception | str | None = None
+        for _attempt in range(2):
+            try:
+                reply = self._invoke(chat, agent, task_id, conversation)
+            except groq.BadRequestError as error:
+                # Groq rejects a generated tool call it cannot parse.
+                if provider_error_code(error) != "tool_use_failed":
+                    raise
+                last_error = error
+            else:
+                if not reply.invalid_tool_calls:
+                    return ToolTurn(
+                        text=str(reply.text) or None,
+                        tool_calls=[
+                            ToolCall(id=call["id"] or "", name=call["name"], arguments=call["args"])
+                            for call in reply.tool_calls
+                        ],
+                    )
+                last_error = "; ".join(
+                    f"{call.get('name')}: {call.get('error') or 'invalid arguments'}"
+                    for call in reply.invalid_tool_calls
+                )
+            conversation = [*conversation, HumanMessage(tool_retry_message(last_error))]
+        raise LLMOutputError(f"{agent}: malformed tool call after a retry: {last_error}") from (
+            last_error if isinstance(last_error, Exception) else None
         )
 
     def _invoke(
@@ -235,8 +261,12 @@ class GroqLLM:
     ) -> AIMessage:
         with log_context.bind(task_id=task_id, agent=agent):
             started = time.monotonic()
-            reply: AIMessage = chat.invoke(messages)
-            latency_ms = round((time.monotonic() - started) * 1000)
+            try:
+                reply: AIMessage = chat.invoke(messages)
+            except Exception:
+                self._record_failed_call(agent, task_id, started)
+                raise
+            latency_ms = elapsed_ms(started)
             usage = reply.usage_metadata
             if usage is None:
                 logger.warning("model reply carried no usage metadata; recording 0 tokens")
@@ -250,11 +280,30 @@ class GroqLLM:
             )
         return reply
 
+    def _record_failed_call(self, agent: str, task_id: uuid.UUID, started: float) -> None:
+        """A failed call still costs latency and counts as a call; never mask its error."""
+        try:
+            record_usage(
+                task_id=task_id,
+                agent=agent,
+                model=self.model,
+                input_tokens=0,
+                output_tokens=0,
+                latency_ms=elapsed_ms(started),
+            )
+        except Exception:
+            logger.exception("could not record failed LLM call")
 
-def is_json_validation_failure(error: groq.BadRequestError) -> bool:
+
+def elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
+def provider_error_code(error: groq.APIStatusError) -> str | None:
+    """The `code` of a Groq error body, e.g. "json_validate_failed"."""
     body = error.body if isinstance(error.body, dict) else {}
     detail = body.get("error", body)
-    return isinstance(detail, dict) and detail.get("code") == "json_validate_failed"
+    return detail.get("code") if isinstance(detail, dict) else None
 
 
 def openai_tool(spec: ToolSpec) -> dict[str, Any]:
@@ -327,7 +376,9 @@ class FakeLLM:
         messages: list[dict],
         tools: list[ToolSpec],
     ) -> ToolTurn:
-        return self._next(
+        # Reject history GroqLLM would reject.
+        [to_langchain(message) for message in messages]
+        turn: ToolTurn = self._next(
             "with_tools",
             agent,
             task_id=task_id,
@@ -335,6 +386,7 @@ class FakeLLM:
             messages=[dict(m) for m in messages],
             tools=list(tools),
         )
+        return replace(turn, text=None) if turn.text == "" else turn
 
     def _next(self, method: str, agent: str, **arguments: Any) -> Any:
         self.calls.append({"method": method, "agent": agent, **arguments})
