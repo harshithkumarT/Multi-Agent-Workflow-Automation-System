@@ -1,5 +1,9 @@
 import type { NextConfig } from "next";
 
+// Where the FastAPI service listens. Read when the server starts (and baked in by
+// `next build`), so the browser only ever talks to this origin.
+const apiUrl = (process.env.API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
+
 const nextConfig: NextConfig = {
   /* config options here */
   experimental: {
@@ -14,6 +18,10 @@ const nextConfig: NextConfig = {
         as: "*.css",
       },
     },
+  },
+  async rewrites() {
+    // Same-origin proxy: the API's httpOnly cookie stays first-party.
+    return [{ source: "/api/:path*", destination: `${apiUrl}/:path*` }];
   },
 };
 
