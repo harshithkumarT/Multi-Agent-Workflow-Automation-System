@@ -1,34 +1,34 @@
 """Fixed-window rate limiting backed by Redis."""
 
-from functools import lru_cache
-
-from fastapi import HTTPException
-from redis.asyncio import Redis
+from fastapi import HTTPException, Request
 
 from app.config import get_settings
+from app.redis_client import redis_or_503
 
 KEY_PREFIX = "ratelimit:"
-REDIS_TIMEOUT_SECONDS = 2
 
 
-@lru_cache
-def _client() -> Redis:
-    return Redis.from_url(
-        get_settings().redis_url,
-        socket_timeout=REDIS_TIMEOUT_SECONDS,
-        socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
-    )
+def client_ip(request: Request) -> str:
+    """The address to count a caller's requests under.
+
+    Each trusted proxy appends the address it received the request from, so with N
+    of them the client is the Nth entry from the right. Anything further left was
+    sent by the client and proves nothing.
+    """
+    proxies = get_settings().trusted_proxy_count
+    if proxies > 0:
+        forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")
+        if len(forwarded) >= proxies and forwarded[-proxies].strip():
+            return forwarded[-proxies].strip()
+    return request.client.host if request.client else "unknown"
 
 
 async def limit(key: str, max_calls: int, window_seconds: int) -> None:
-    """Count one call against `key`; raise 429 once the window's allowance is used up.
-
-    If Redis is unreachable the error propagates, so callers fail closed.
-    """
+    """Count one call against `key`; raise 429 once the window's allowance is used up."""
     name = KEY_PREFIX + key
     # One MULTI transaction: a crash cannot leave a counter that never expires.
     # EXPIRE NX sets the expiry only on a new counter, so the window is fixed.
-    async with _client().pipeline(transaction=True) as pipeline:
+    async with redis_or_503() as redis, redis.pipeline(transaction=True) as pipeline:
         pipeline.incr(name)
         pipeline.expire(name, window_seconds, nx=True)
         pipeline.ttl(name)
@@ -40,10 +40,3 @@ async def limit(key: str, max_calls: int, window_seconds: int) -> None:
             detail="Too many attempts. Try again later.",
             headers={"Retry-After": str(max(ttl, 1))},
         )
-
-
-async def close_rate_limiter() -> None:
-    """Close pooled connections; the next call builds a fresh client."""
-    if _client.cache_info().currsize:
-        await _client().aclose()
-        _client.cache_clear()

@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import async_session
 from app.models import User
-from app.security import InvalidToken, decode_token
+from app.revocation import is_revoked
+from app.security import InvalidToken, decode_claims
 
 ACCESS_TOKEN_COOKIE = "access_token"
 
@@ -29,11 +30,14 @@ async def get_current_user(
     if access_token is None:
         raise unauthenticated
     try:
-        user_id = decode_token(access_token)
+        claims = decode_claims(access_token)
     except InvalidToken:
         raise unauthenticated from None
 
-    user = await db.get(User, user_id)
+    if await is_revoked(claims.jti):
+        raise unauthenticated
+
+    user = await db.get(User, claims.user_id)
     if user is None:
         raise unauthenticated
     # Ends the read transaction, so long-lived responses (event streams) do not

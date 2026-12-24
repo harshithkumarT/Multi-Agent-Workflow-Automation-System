@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     )
     redis_url: str = Field("redis://localhost:6380/0", repr=False)
     frontend_origin: str = "http://localhost:3000"
+    # Reverse proxies in front of the API that append to X-Forwarded-For. At 0 the
+    # header is ignored, because anyone can send it.
+    trusted_proxy_count: int = Field(0, ge=0)
 
     jwt_secret: str = Field(DEV_JWT_SECRET, repr=False)
     jwt_ttl_minutes: int = 60
