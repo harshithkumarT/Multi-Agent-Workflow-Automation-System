@@ -25,7 +25,7 @@ import groq
 import psycopg
 import redis.exceptions
 from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.types import Command
+from langgraph.types import Command, Interrupt
 from pydantic import ValidationError
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 
 class SegmentError(Exception):
     """The checkpoint is not in a state this segment can continue from."""
+
+
+class TaskBusy(Exception):
+    """Another job holds the task's lock, and this job still has work to do."""
 
 
 # Transient: the job is retried with backoff, and the task stays `running` meanwhile.
@@ -107,15 +111,17 @@ def task_lock(task_id: uuid.UUID) -> Iterator[bool]:
         yield acquired
     finally:
         released = False
-        if acquired:
-            try:
+        try:
+            if acquired:
                 released = bool(connection.scalar(_UNLOCK, key))
-            except Exception:
-                logger.exception("could not release the lock on task %s", task_id)
-        if acquired and not released:
-            # A session lock outlives the checkout: never pool a connection still holding it.
-            connection.invalidate()
-        connection.close()
+        except Exception:
+            logger.exception("could not release the lock on task %s", task_id)
+        finally:
+            # Runs even if the unlock is interrupted (KeyboardInterrupt, a time limit).
+            if acquired and not released:
+                # A session lock outlives the checkout: never pool a connection holding it.
+                connection.invalidate()
+            connection.close()
 
 
 def current_status(task_id: uuid.UUID) -> str:
@@ -153,34 +159,61 @@ def run_segment(
     `resume` is the human decision to answer the approval gate with. On a retryable
     error the exception propagates and the task stays `running`, unless
     `final_attempt` is set, in which case the task is marked `failed` first.
+    Raises TaskBusy if another job holds the task and this one still has work to do.
     """
-    with bind(task_id=task_id), task_lock(task_id) as acquired:
+    with bind(task_id=task_id):
+        try:
+            return _run_segment(task_id, resume)
+        except TaskBusy:
+            raise
+        except RETRYABLE_ERRORS as error:
+            if final_attempt:
+                _fail_safely(task_id, error)
+            else:
+                logger.warning("task %s hit a retryable error", task_id, exc_info=True)
+            raise
+        except DETERMINISTIC_ERRORS as error:
+            logger.warning("task %s failed", task_id, exc_info=True)
+            return _fail_safely(task_id, error)
+        except Exception as error:
+            # Not retried either; keep the traceback for the job's own failure record.
+            logger.exception("task %s failed unexpectedly", task_id)
+            _fail_safely(task_id, error)
+            raise
+
+
+def _run_segment(task_id: uuid.UUID, resume: dict | None) -> str:
+    with task_lock(task_id) as acquired:
         if not acquired:
-            logger.info("task %s is already being run; skipping", task_id)
-            return current_status(task_id)
-        return _run_locked(task_id, resume, final_attempt)
-
-
-def _run_locked(task_id: uuid.UUID, resume: dict | None, final_attempt: bool) -> str:
-    task = _start(task_id, resume)
-    if isinstance(task, str):
-        return task
-    try:
+            return _while_locked(task_id, resume)
+        task = _start(task_id, resume)
+        if isinstance(task, str):
+            return task
         return _run_graph(task, resume)
-    except RETRYABLE_ERRORS as error:
-        if final_attempt:
-            _fail(task_id, error)
+
+
+def _while_locked(task_id: uuid.UUID, resume: dict | None) -> str:
+    """Another job holds the task. Raise TaskBusy if this job has work left for later.
+
+    It has, if the task is still queued (a run job) or its newest approval is the
+    decided one this job carries (a resume job, possibly enqueued while the job that
+    recorded the approval was still releasing the lock). Otherwise it is a duplicate.
+    """
+    with sync_session() as session:
+        status = session.scalar(select(Task.status).where(Task.id == task_id))
+        if status is None:
+            return NOT_FOUND
+        if status in TERMINAL_STATUSES:
+            return status.value
+        if resume is None:
+            busy = status == TaskStatus.QUEUED
         else:
-            logger.warning("task %s hit a retryable error", task_id, exc_info=True)
-        raise
-    except DETERMINISTIC_ERRORS as error:
-        logger.warning("task %s failed", task_id, exc_info=True)
-        return _fail(task_id, error)
-    except Exception as error:
-        # Not retried either; keep the traceback for the job's own failure record.
-        logger.exception("task %s failed unexpectedly", task_id)
-        _fail(task_id, error)
-        raise
+            busy = _is_latest_decision(session, task_id, resume)
+        session.commit()
+    if busy:
+        raise TaskBusy(f"task {task_id} is being run by another job")
+    logger.info("task %s is already being run; skipping a duplicate job", task_id)
+    return status.value
 
 
 def _start(task_id: uuid.UUID, resume: dict | None) -> Task | str:
@@ -236,8 +269,12 @@ def _run_graph(task: Task, resume: dict | None) -> str:
                 task_id=str(task.id), user_id=str(task.user_id), prompt=task.prompt
             )
         elif snapshot.interrupts:
-            # Without a decision there is nothing to do but record the pause again.
-            graph_input = _NOTHING_TO_RUN if resume is None else Command(resume=resume)
+            if resume is not None and _answers(resume, snapshot.interrupts[0].id):
+                graph_input = Command(resume=resume)
+            else:
+                # No decision yet for this interrupt (a crash came before its approval was
+                # recorded, or the decision answers an earlier one): record the pause.
+                graph_input = _NOTHING_TO_RUN
         elif snapshot.next:
             # Redelivered after a crash, or retried after a failed step: carry on from the
             # checkpoint. A decision already given is in the state; never resend it.
@@ -250,11 +287,24 @@ def _run_graph(task: Task, resume: dict | None) -> str:
             snapshot = graph.get_state(config)
 
     if snapshot.interrupts:
-        return _pause(task.id, snapshot.values, snapshot.interrupts[0].value)
+        return _pause(task.id, snapshot.values, snapshot.interrupts[0])
     return _finish(task.id, snapshot.values)
 
 
-def _pause(task_id: uuid.UUID, values: dict, draft: dict) -> str:
+def _answers(resume: dict, interrupt_id: str) -> bool:
+    """Whether the decision's approval was recorded for this interrupt."""
+    try:
+        approval_id = uuid.UUID(str(resume.get("approval_id")))
+    except ValueError:
+        return False
+    with sync_session() as session:
+        recorded = session.scalar(select(Approval.interrupt_id).where(Approval.id == approval_id))
+        session.commit()
+    return recorded is not None and recorded == interrupt_id
+
+
+def _pause(task_id: uuid.UUID, values: dict, interrupt: Interrupt) -> str:
+    draft = interrupt.value
     with sync_session() as session:
         moved = session.execute(
             update(Task)
@@ -266,7 +316,7 @@ def _pause(task_id: uuid.UUID, values: dict, draft: dict) -> str:
             session.rollback()
             return current_status(task_id)
         # The draft exactly as the graph will send it once approved.
-        approval = Approval(task_id=task_id, payload=draft)
+        approval = Approval(task_id=task_id, payload=draft, interrupt_id=interrupt.id)
         session.add(approval)
         session.flush()
         emit_event(
@@ -311,8 +361,22 @@ def _finish(task_id: uuid.UUID, values: dict) -> str:
     return status.value
 
 
-def _fail(task_id: uuid.UUID, error: BaseException) -> str:
-    message = f"{type(error).__name__}: {error}"
+def _fail_safely(task_id: uuid.UUID, error: BaseException) -> str:
+    """_fail, without letting a failure to record it hide the error that caused it."""
+    try:
+        return _fail(task_id, error)
+    except Exception:
+        logger.exception("could not mark task %s failed", task_id)
+        return TaskStatus.RUNNING.value  # left as it was
+
+
+def fail_task(task_id: uuid.UUID, message: str) -> str:
+    """Mark an unfinished task failed with `message` and emit task.failed; return its status."""
+    return _fail(task_id, message)
+
+
+def _fail(task_id: uuid.UUID, error: BaseException | str) -> str:
+    message = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
     with sync_session() as session:
         moved = session.execute(
             update(Task)

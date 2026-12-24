@@ -194,6 +194,8 @@ class Approval(Base):
         server_default=ApprovalStatus.PENDING.value,
     )
     feedback: Mapped[str | None]
+    # The graph interrupt this approval answers; a decision resumes only that interrupt.
+    interrupt_id: Mapped[str | None]
     decided_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")
     )

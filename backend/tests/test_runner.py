@@ -2,8 +2,11 @@ import threading
 import uuid
 
 import pytest
-from sqlalchemy import select, update
+from celery.exceptions import Retry
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import OperationalError
 
+from app.db import get_async_engine, get_sync_engine
 from app.llm import FakeLLM, LLMOutputError, ToolCall, ToolTurn, set_llm_for_tests
 from app.mailer import MailError, set_mailer_for_tests
 from app.memory import HashEmbedder, PgVectorMemoryStore, set_memory_store_for_tests
@@ -19,9 +22,9 @@ from app.models import (
 )
 from app.tools.sanitize import wrap_untrusted
 from app.workflow import graph as graph_module
-from app.workflow import nodes
+from app.workflow import nodes, runner
 from app.workflow.nodes import Draft, Plan, Review
-from app.workflow.runner import resume_decision, run_segment
+from app.workflow.runner import TaskBusy, resume_decision, run_segment
 
 
 def plan() -> Plan:
@@ -401,19 +404,27 @@ def test_resume_decision_reads_the_decided_approval(db, task, llm, outbox):
 # The Celery jobs
 
 
-def deliver(job, *args: str):
-    """Run a job the way a worker would, delivering each retry until it stops retrying."""
+def deliver(job, *args: str, between_retries=None):
+    """Run a job the way a worker would, delivering each retry until it stops retrying.
+
+    `between_retries(retry)` is called with each Retry before it is delivered.
+    """
     from celery.exceptions import Retry
 
     retries = 0
+    kwargs: dict = {}
     while True:
         try:
-            return job.apply(args=list(args), retries=retries, throw=True).get()
-        except Retry:
+            return job.apply(args=list(args), kwargs=kwargs, retries=retries, throw=True).get()
+        except Retry as retry:
+            if between_retries is not None:
+                between_retries(retry)
             retries += 1
+            kwargs = dict(retry.sig.kwargs)
 
 
 def test_celery_app_is_configured_for_redelivery():
+    from app import worker
     from app.worker import celery_app, resume_task, run_task
 
     conf = celery_app.conf
@@ -425,10 +436,10 @@ def test_celery_app_is_configured_for_redelivery():
     assert conf.task_serializer == conf.result_serializer == "json"
     assert conf.accept_content == ["json"]
     for job in (run_task, resume_task):
-        assert job.max_retries == 3
-        assert job.retry_backoff
-        assert MailError in job.autoretry_for
-        assert LLMOutputError not in job.autoretry_for
+        assert job.max_retries is None  # the jobs count their own retry budgets
+    assert worker.MAX_RETRIES == 3
+    assert MailError in worker.RETRYABLE_ERRORS
+    assert LLMOutputError not in worker.RETRYABLE_ERRORS
 
 
 def test_resume_job_retries_a_mail_error_and_sends_once(db, task, llm, outbox):
@@ -472,3 +483,195 @@ def test_resume_job_for_a_pending_approval_does_nothing(db, task, llm, outbox):
 
     assert deliver(resume_task, str(task.id), str(approval.id)) == "awaiting_approval"
     assert len(fake.calls) == calls
+
+
+# Task 10 fix round 1
+
+
+@pytest.fixture
+def redis_cleanup(settings):
+    import redis
+
+    yield
+    with redis.Redis.from_url(settings.redis_url) as client:
+        client.flushdb()
+
+
+@pytest.fixture
+def held_lock():
+    """`held_lock(task_id)` takes the task's advisory lock as another worker would."""
+    connections = []
+
+    def hold(task_id):
+        connection = get_sync_engine().connect().execution_options(isolation_level="AUTOCOMMIT")
+        connection.execute(text("SELECT pg_advisory_lock(hashtext(:key))"), {"key": str(task_id)})
+        connections.append(connection)
+        return connection
+
+    yield hold
+    for connection in connections:
+        if not connection.closed:
+            release(connection)
+
+
+def release(connection) -> None:
+    connection.invalidate()
+    connection.close()
+
+
+def test_a_resume_that_finds_the_task_locked_retries_instead_of_dropping(
+    db, task, llm, outbox, held_lock, redis_cleanup
+):
+    from app.worker import resume_task
+
+    llm(happy_script())
+    run_segment(task.id)
+    [approval] = approvals(db, task)
+    resume = decide(db, approval, ApprovalStatus.APPROVED)
+    lock = held_lock(task.id)
+
+    with pytest.raises(TaskBusy):
+        run_segment(task.id, resume=resume)
+    with pytest.raises(Retry) as retry:
+        resume_task.apply(args=[str(task.id), str(approval.id)], throw=True)
+    assert isinstance(retry.value.exc, TaskBusy)
+
+    release(lock)
+    assert deliver(resume_task, str(task.id), str(approval.id)) == "completed"
+    assert len(outbox) == 1
+
+
+def test_a_run_that_finds_a_queued_task_locked_retries(db, task, llm, outbox, held_lock):
+    llm(happy_script())
+    held_lock(task.id)
+
+    with pytest.raises(TaskBusy):
+        run_segment(task.id)
+
+
+def test_busy_retries_do_not_use_up_the_failure_budget(
+    db, task, llm, outbox, held_lock, redis_cleanup
+):
+    from app.worker import resume_task
+
+    llm(happy_script())
+    run_segment(task.id)
+    [approval] = approvals(db, task)
+    decide(db, approval, ApprovalStatus.APPROVED)
+    lock = held_lock(task.id)
+    busy = []
+
+    def after_retry(retry):
+        if isinstance(retry.exc, TaskBusy):
+            busy.append(1)
+            if len(busy) == 5:
+                release(lock)
+                outbox.fail = 3  # three failures still leave the final attempt
+
+    assert deliver(resume_task, str(task.id), str(approval.id), between_retries=after_retry) == (
+        "completed"
+    )
+    assert len(busy) == 5
+    assert len(outbox) == 1
+    assert "task.failed" not in event_types(db, task)
+
+
+def test_a_stale_resume_redelivered_after_a_crash_does_not_answer_the_new_draft(
+    db, task, llm, outbox, monkeypatch
+):
+    fake = llm(happy_script(executor=[draft(1), draft(2), draft(3)]))
+    run_segment(task.id)
+    [first] = approvals(db, task)
+    assert first.interrupt_id
+    stale = decide(db, first, ApprovalStatus.CHANGES_REQUESTED, "make it shorter")
+    real_pause = runner._pause
+    crashes = []
+
+    def crash_before_recording(*args, **kwargs):
+        if not crashes:
+            crashes.append(1)
+            raise KeyboardInterrupt  # killed after the second draft, before its approval
+        return real_pause(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_pause", crash_before_recording)
+    with pytest.raises(KeyboardInterrupt):
+        run_segment(task.id, resume=stale)
+
+    status = run_segment(task.id, resume=stale)
+
+    assert status == "awaiting_approval"
+    assert agent_calls(fake, "executor") == 2
+    old, new = approvals(db, task)
+    assert new.status == ApprovalStatus.PENDING
+    assert new.payload["email_subject"] == "Agent frameworks 2"
+    assert new.interrupt_id and new.interrupt_id != old.interrupt_id
+
+
+def test_a_message_redelivered_too_often_fails_the_task_once(db, task, monkeypatch, redis_cleanup):
+    from app import worker
+
+    deliveries = []
+
+    def crashing_segment(task_id, **kwargs):
+        deliveries.append(1)
+        return "running"  # as if the worker died before acknowledging
+
+    monkeypatch.setattr(worker, "run_segment", crashing_segment)
+
+    for _ in range(7):
+        worker.run_task.apply(args=[str(task.id)], task_id="message-1", throw=True)
+
+    assert len(deliveries) == worker.MAX_DELIVERIES
+    failed = fresh_task(db, task)
+    assert failed.status == TaskStatus.FAILED
+    assert "delivered" in failed.error
+    assert event_types(db, task).count("task.failed") == 1
+
+
+def test_a_failure_to_record_failed_is_logged_and_does_not_mask_the_error(
+    db, task, llm, outbox, monkeypatch, caplog
+):
+    llm(happy_script())
+    run_segment(task.id)
+    [approval] = approvals(db, task)
+    resume = decide(db, approval, ApprovalStatus.APPROVED)
+    outbox.fail = 1
+
+    def database_down(*args, **kwargs):
+        raise OperationalError("UPDATE tasks", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(runner, "_fail", database_down)
+
+    with pytest.raises(MailError):
+        run_segment(task.id, resume=resume, final_attempt=True)
+
+    assert "could not mark task" in caplog.text
+
+
+def test_a_retryable_error_before_the_graph_on_the_final_attempt_fails_the_task(
+    db, task, llm, monkeypatch
+):
+    llm(happy_script())
+
+    def database_down(task_id):
+        raise OperationalError("SELECT pg_try_advisory_lock", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(runner, "task_lock", database_down)
+
+    with pytest.raises(OperationalError):
+        run_segment(task.id, final_attempt=True)
+
+    assert fresh_task(db, task).status == TaskStatus.FAILED
+    assert event_types(db, task) == ["task.failed"]
+
+
+def test_worker_process_init_replaces_inherited_connection_pools():
+    from app.worker import _reset_connections_after_fork
+
+    sync_pool = get_sync_engine().pool
+    async_pool = get_async_engine().sync_engine.pool
+
+    _reset_connections_after_fork()
+
+    assert get_sync_engine().pool is not sync_pool
+    assert get_async_engine().sync_engine.pool is not async_pool
