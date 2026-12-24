@@ -391,8 +391,7 @@ def test_overlong_and_missing_extras_are_tidied_not_refused():
     questions = draft(open_questions=["q" * 900] * 9).open_questions
     assert [len(q) for q in questions] == [300] * 5
     assert Review(verdict="approve", feedback="f").confidence == "medium"
-    with pytest.raises(ValueError):
-        Review(verdict="approve", feedback="f", confidence="total")
+    assert Review(verdict="approve", feedback="f", confidence="total").confidence == "medium"
 
 
 # --- events ---
@@ -599,3 +598,15 @@ async def test_changes_on_a_cancelled_clarification_are_a_conflict(user, db, enq
     changes = {"decision": "changes_requested", "feedback": "shorter"}
     response = await user.post(f"/approvals/{approval.id}/decision", json=changes)
     assert response.status_code == 409
+
+
+@pytest.mark.parametrize("written", ["null", "None", " n/a "])
+def test_a_question_that_only_says_there_is_none_is_no_question(written):
+    assert Plan(steps=["s"], clarifying_question=written).clarifying_question is None
+
+
+@pytest.mark.parametrize(
+    ("written", "level"), [("High", "high"), (None, "medium"), ("sure", "medium")]
+)
+def test_a_confidence_the_model_wrote_loosely_does_not_fail_the_review(written, level):
+    assert Review(verdict="approve", feedback="ok", confidence=written).confidence == level

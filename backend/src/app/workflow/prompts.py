@@ -59,7 +59,8 @@ markdown, and an email (subject and body) that delivers its key points to the re
 Do not invent facts that are not in the findings. If the reviewer did not approve the
 findings, state their limitations in the report. If the human asked for changes to an
 earlier draft, apply them. Do not address the email to anyone by address; the recipient
-is set by the user.
+is set by the user. Write the email body as plain text, without markdown: it is sent
+as written.
 In open_questions, list up to 5 short points that matter to the request and that the
 findings could not confirm; the human sees them before approving. Leave it empty when
 there are none, and do not pad it.

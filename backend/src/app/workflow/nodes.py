@@ -87,6 +87,9 @@ class ResearchFailed(Exception):
         self.user_message = user_message
 
 
+NO_TEXT = {"", "null", "none", "n/a"}
+
+
 def one_line(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
@@ -96,9 +99,19 @@ def one_line(text: str, limit: int) -> str:
 # one is no reason to repeat an LLM call or fail a task.
 def tidy_text(limit: int) -> BeforeValidator:
     def tidy(value: Any) -> Any:
-        return (one_line(value, limit) or None) if isinstance(value, str) else value
+        if not isinstance(value, str):
+            return value
+        text = one_line(value, limit)
+        # Some models write the word instead of leaving the field empty.
+        return None if text.lower() in NO_TEXT else text
 
     return BeforeValidator(tidy)
+
+
+def lowered(value: Any) -> Any:
+    """ "High" for "high"; anything that is not a known level becomes the default."""
+    level = value.strip().lower() if isinstance(value, str) else None
+    return level if level in ("high", "medium", "low") else "medium"
 
 
 def tidy_list(count: int, limit: int) -> BeforeValidator:
@@ -128,7 +141,7 @@ class Plan(BaseModel):
 class Review(BaseModel):
     verdict: Literal["approve", "revise"]
     feedback: str
-    confidence: Literal["high", "medium", "low"] = "medium"
+    confidence: Annotated[Literal["high", "medium", "low"], BeforeValidator(lowered)] = "medium"
 
 
 class Draft(BaseModel):

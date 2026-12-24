@@ -41,6 +41,11 @@ export default function ClarificationPanel({
   }
 
   function carryOn() {
+    // The agents ask once, so a typed answer must not be dropped by the other button.
+    if (answer.trim()) {
+      setFeedbackError("You have typed an answer. Send it, or clear the box to continue without one.");
+      return;
+    }
     setSendingAnswer(false);
     decide("approved", null, { feedbackShown: true, answered: false });
   }
