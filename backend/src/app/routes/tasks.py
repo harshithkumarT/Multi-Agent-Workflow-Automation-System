@@ -117,12 +117,17 @@ async def _enqueue_run(task: Task, db: DbSession) -> None:
     except Exception:
         logger.exception("could not enqueue task %s", task.id)
         message = "The task could not be queued. Try again."
-        await db.execute(
+        failed = await db.scalar(
             update(Task)
             .where(Task.id == task.id, Task.status == TaskStatus.QUEUED)
             .values(status=TaskStatus.FAILED, error=message)
+            .returning(Task.id)
         )
-        await emit_event_async(db, task.id, "task.failed", None, {"error": message})
+        # A concurrent cancel already ended the task; its event is the final one.
+        if failed is not None:
+            await emit_event_async(db, task.id, "task.failed", None, {"error": message})
+        else:
+            await db.commit()
         raise HTTPException(status_code=503, detail=message) from None
 
 

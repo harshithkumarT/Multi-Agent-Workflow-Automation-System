@@ -343,3 +343,46 @@ async def test_detail_counts_the_change_requests_already_made(auth_client, db, e
 
     assert body["change_request_count"] == 2
     assert body["max_change_requests"] == 3
+
+
+def refuse_enqueue(monkeypatch, before_raising=None):
+    from app import worker
+
+    def delay(task_id):
+        if before_raising is not None:
+            before_raising(uuid.UUID(task_id))
+        raise ConnectionError("broker down")
+
+    monkeypatch.setattr(worker.run_task, "delay", delay)
+
+
+async def test_a_broker_failure_on_create_fails_the_task_with_one_event(
+    auth_client, db, monkeypatch
+):
+    http = await new_user(auth_client)
+    refuse_enqueue(monkeypatch)
+
+    response = await http.post("/tasks", json=BODY)
+
+    assert response.status_code == 503
+    task = db.scalars(select(Task)).one()
+    assert task.status == TaskStatus.FAILED
+    assert event_types(db, task.id) == ["task.created", "task.failed"]
+
+
+async def test_a_broker_failure_after_a_concurrent_cancel_emits_no_failure(
+    auth_client, db, monkeypatch
+):
+    def cancel_meanwhile(task_id):
+        set_status(db, task_id, TaskStatus.CANCELLED)
+
+    http = await new_user(auth_client)
+    refuse_enqueue(monkeypatch, cancel_meanwhile)
+
+    response = await http.post("/tasks", json=BODY)
+
+    assert response.status_code == 503
+    task = db.scalars(select(Task)).one()
+    db.refresh(task)
+    assert task.status == TaskStatus.CANCELLED
+    assert "task.failed" not in event_types(db, task.id)
