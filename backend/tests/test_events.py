@@ -117,6 +117,7 @@ def test_event_types_are_exact():
         "review.verdict",
         "approval.requested",
         "approval.decided",
+        "approval.reopened",
         "side_effect.done",
         "task.completed",
         "task.failed",

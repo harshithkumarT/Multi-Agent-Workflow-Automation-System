@@ -1,10 +1,9 @@
 """Create, list, read and cancel tasks."""
 
-import base64
-import binascii
+import hashlib
+import json
 import logging
 import uuid
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -15,16 +14,24 @@ from app import worker
 from app.deps import CurrentUser, DbSession, OwnedTask
 from app.events import emit_event_async
 from app.models import Approval, ApprovalStatus, Task, TaskStatus, User
+from app.pagination import (
+    DEFAULT_PAGE_SIZE,
+    MAX_CURSOR_LENGTH,
+    MAX_PAGE_SIZE,
+    decode_cursor,
+    encode_cursor,
+)
 from app.ratelimit import limit
 from app.redis_client import redis_or_503
 from app.schemas import ApprovalOut, TaskCreate, TaskDetail, TaskOut, TaskPage
 
 CREATE_MAX_PER_WINDOW = 10
 CREATE_WINDOW_SECONDS = 60
+# A claim lives briefly until its task is committed, so a request that dies in
+# between frees the key soon; then it is kept for the replay window.
+IDEMPOTENCY_CLAIM_TTL_SECONDS = 60
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
-DEFAULT_PAGE_SIZE = 20
-MAX_PAGE_SIZE = 100
 CANCELLABLE = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.AWAITING_APPROVAL)
 
 logger = logging.getLogger(__name__)
@@ -36,13 +43,31 @@ def _idempotency_name(user_id: uuid.UUID, key: str) -> str:
     return f"idempotency:create-task:{user_id}:{key}"
 
 
-async def _claim(name: str, task_id: uuid.UUID) -> str | None:
-    """Claim the key for `task_id`. Returns None if claimed, else the task id it holds."""
+def _request_hash(body: TaskCreate) -> str:
+    canonical = json.dumps(
+        {"prompt": body.prompt, "recipient_email": body.recipient_email},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def _claim(name: str, value: str) -> str | None:
+    """Claim the key with `value`. Returns None if claimed, else the value it holds."""
     async with redis_or_503() as redis:
-        if await redis.set(name, str(task_id), nx=True, ex=IDEMPOTENCY_TTL_SECONDS):
+        if await redis.set(name, value, nx=True, ex=IDEMPOTENCY_CLAIM_TTL_SECONDS):
             return None
         held = await redis.get(name)
     return held.decode() if held is not None else ""
+
+
+async def _keep(name: str) -> None:
+    """Keep a claim for the replay window, now that its task is committed."""
+    try:
+        async with redis_or_503() as redis:
+            await redis.expire(name, IDEMPOTENCY_TTL_SECONDS)
+    except HTTPException:
+        logger.warning("could not extend an idempotency key; replays end when it expires")
 
 
 async def _release(name: str) -> None:
@@ -53,10 +78,15 @@ async def _release(name: str) -> None:
         logger.warning("could not release idempotency key; it expires on its own")
 
 
-async def _replay(held: str, user: User, db: DbSession) -> Task:
-    """The task an earlier request with the same key created."""
+async def _replay(held: str, request_hash: str, user: User, db: DbSession) -> Task:
+    """The task an earlier request with the same key and body created."""
+    held_id, _, held_hash = held.partition(":")
+    if held_hash and held_hash != request_hash:
+        raise HTTPException(
+            status_code=422, detail="Idempotency-Key reused with a different request"
+        )
     try:
-        task_id = uuid.UUID(held)
+        task_id = uuid.UUID(held_id)
     except ValueError:
         task_id = None
     task = None
@@ -101,9 +131,10 @@ async def create_task(
     claim = None
     if idempotency_key is not None:
         claim = _idempotency_name(user.id, idempotency_key)
-        held = await _claim(claim, task_id)
+        request_hash = _request_hash(body)
+        held = await _claim(claim, f"{task_id}:{request_hash}")
         if held is not None:
-            return await _replay(held, user, db)
+            return await _replay(held, request_hash, user, db)
 
     try:
         await limit(f"create-task:{user.id}", CREATE_MAX_PER_WINDOW, CREATE_WINDOW_SECONDS)
@@ -113,6 +144,8 @@ async def create_task(
         db.add(task)
         await db.flush()
         await emit_event_async(db, task.id, "task.created")  # commits the task too
+        if claim is not None:
+            await _keep(claim)
         await _enqueue_run(task, db)
     except BaseException:
         if claim is not None:
@@ -121,30 +154,17 @@ async def create_task(
     return task
 
 
-def _encode_cursor(task: Task) -> str:
-    raw = f"{task.created_at.isoformat()}|{task.id}".encode()
-    return base64.urlsafe_b64encode(raw).decode()
-
-
-def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
-    try:
-        created_at, task_id = base64.urlsafe_b64decode(cursor.encode()).decode().split("|")
-        return datetime.fromisoformat(created_at), uuid.UUID(task_id)
-    except (binascii.Error, UnicodeDecodeError, ValueError):
-        raise HTTPException(status_code=422, detail="Invalid cursor") from None
-
-
 @router.get("", response_model=TaskPage)
 async def list_tasks(
     user: CurrentUser,
     db: DbSession,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
-    cursor: Annotated[str | None, Query(max_length=200)] = None,
+    cursor: Annotated[str | None, Query(max_length=MAX_CURSOR_LENGTH)] = None,
 ) -> TaskPage:
     """The caller's tasks, newest first. Pass `next_cursor` back to get the next page."""
     query = select(Task).where(Task.user_id == user.id)
     if cursor is not None:
-        created_at, task_id = _decode_cursor(cursor)
+        created_at, task_id = decode_cursor(cursor)
         query = query.where(tuple_(Task.created_at, Task.id) < tuple_(created_at, task_id))
     tasks = list(
         await db.scalars(query.order_by(Task.created_at.desc(), Task.id.desc()).limit(limit + 1))
@@ -153,7 +173,7 @@ async def list_tasks(
     page, more = tasks[:limit], len(tasks) > limit
     return TaskPage(
         items=[TaskOut.model_validate(task) for task in page],
-        next_cursor=_encode_cursor(page[-1]) if more else None,
+        next_cursor=encode_cursor(page[-1].created_at, page[-1].id) if more else None,
     )
 
 
@@ -181,6 +201,8 @@ async def get_task(task: OwnedTask, db: DbSession) -> TaskDetail:
 @router.post("/{task_id}/cancel", response_model=TaskOut)
 async def cancel_task(task_id: uuid.UUID, user: CurrentUser, db: DbSession) -> Task:
     """Cancel an unfinished task; a pending approval is rejected with it."""
+    # Ownership is part of the guarded UPDATE (not get_owned_task) so the check and the
+    # status change are one atomic step.
     # Guarded by the status, so it cannot race a decision or the worker's own updates.
     task = await db.scalar(
         update(Task)

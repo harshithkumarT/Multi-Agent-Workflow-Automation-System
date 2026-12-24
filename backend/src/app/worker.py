@@ -4,21 +4,28 @@ Start a worker with: `celery -A app.worker worker --loglevel=INFO`.
 
 A job's message is acknowledged only after the job returns, so a killed worker's
 job is delivered again; run_segment then continues from the task's checkpoint.
+
+Celery beat runs reconcile_stuck_tasks every minute, which re-enqueues jobs that
+were lost (see its docstring). Run beat once per deployment: `celery -A app.worker beat`.
 """
 
 import logging
 import random
 import uuid
 from collections.abc import Callable
+from datetime import timedelta
 
-from celery import Celery, Task
+from celery import Celery
+from celery import Task as Job
 from celery.signals import setup_logging, worker_init, worker_process_init
 from celery.utils.time import get_exponential_backoff_interval
 from redis.exceptions import RedisError
+from sqlalchemy import and_, func, or_, select, true
 
 from app.config import get_settings
-from app.db import get_async_engine, get_sync_engine
+from app.db import get_async_engine, get_sync_engine, sync_session
 from app.logging import configure_logging
+from app.models import Approval, ApprovalStatus, Task, TaskStatus
 from app.redis_client import get_sync_redis
 from app.workflow.runner import (
     RETRYABLE_ERRORS,
@@ -43,6 +50,15 @@ BUSY_JITTER_SECONDS = 3
 MAX_DELIVERIES = 5
 DELIVERY_COUNT_TTL_SECONDS = 24 * 60 * 60
 
+RECONCILE_INTERVAL_SECONDS = 60
+# How long a task may sit before its job is presumed lost.
+QUEUED_GRACE_SECONDS = 120
+DECIDED_GRACE_SECONDS = 60
+RUNNING_GRACE_SECONDS = 900 + 120  # task_time_limit plus a margin
+# A task re-enqueued by one sweep is skipped by the sweeps that overlap it.
+RECONCILE_CLAIM_TTL_SECONDS = 120
+RECONCILE_BATCH_SIZE = 500
+
 logger = logging.getLogger(__name__)
 
 celery_app = Celery("agentflow")
@@ -58,13 +74,21 @@ celery_app.conf.update(
     task_time_limit=900,
     task_soft_time_limit=840,
     broker_connection_retry_on_startup=True,
+    beat_schedule={
+        "reconcile-stuck-tasks": {
+            "task": "agentflow.reconcile_stuck_tasks",
+            "schedule": RECONCILE_INTERVAL_SECONDS,
+            # A sweep that waited longer than the interval is superseded by the next.
+            "options": {"expires": RECONCILE_INTERVAL_SECONDS},
+        }
+    },
 )
 
 # Retries are decided in _attempt, which counts both budgets itself.
 JOB_OPTIONS = {"bind": True, "max_retries": None}
 
 
-def _deliveries(job: Task) -> int:
+def _deliveries(job: Job) -> int:
     """How often this attempt's message has been delivered, counting this time.
 
     A retry is a new message (its retry count differs); only a redelivery of the
@@ -81,7 +105,7 @@ def _deliveries(job: Task) -> int:
     return int(count)
 
 
-def _fail_poisoned(job: Task, task_id: uuid.UUID, busy_retries: int) -> str:
+def _fail_poisoned(job: Job, task_id: uuid.UUID, busy_retries: int) -> str:
     """Fail the task of a message that keeps killing its worker; retry if that fails."""
     try:
         return fail_task(
@@ -98,7 +122,7 @@ def _fail_poisoned(job: Task, task_id: uuid.UUID, busy_retries: int) -> str:
 
 
 def _attempt(
-    job: Task,
+    job: Job,
     task_id: uuid.UUID,
     busy_retries: int,
     poisoned: bool,
@@ -134,7 +158,7 @@ def _attempt(
 
 
 @celery_app.task(name="agentflow.run_task", **JOB_OPTIONS)
-def run_task(self: Task, task_id: str, busy_retries: int = 0, poisoned: bool = False) -> str:
+def run_task(self: Job, task_id: str, busy_retries: int = 0, poisoned: bool = False) -> str:
     task_uuid = uuid.UUID(task_id)
 
     def segment(final_attempt: bool) -> str:
@@ -145,7 +169,7 @@ def run_task(self: Task, task_id: str, busy_retries: int = 0, poisoned: bool = F
 
 @celery_app.task(name="agentflow.resume_task", **JOB_OPTIONS)
 def resume_task(
-    self: Task, task_id: str, approval_id: str, busy_retries: int = 0, poisoned: bool = False
+    self: Job, task_id: str, approval_id: str, busy_retries: int = 0, poisoned: bool = False
 ) -> str:
     task_uuid = uuid.UUID(task_id)
 
@@ -157,6 +181,93 @@ def resume_task(
         return run_segment(task_uuid, resume=decision, final_attempt=final_attempt)
 
     return _attempt(self, task_uuid, busy_retries, poisoned, segment)
+
+
+def _stuck_tasks() -> list:
+    """Unfinished tasks whose job looks lost, each with its newest approval if any."""
+    newest = (
+        select(Approval.id, Approval.status, Approval.decided_at)
+        .where(Approval.task_id == Task.id)
+        .order_by(Approval.created_at.desc(), Approval.id.desc())
+        .limit(1)
+        .lateral("newest")
+    )
+    now = func.now()
+    query = (
+        select(
+            Task.id,
+            Task.status,
+            newest.c.id.label("approval_id"),
+            newest.c.status.label("approval_status"),
+        )
+        .outerjoin(newest, true())
+        .where(
+            or_(
+                and_(
+                    Task.status == TaskStatus.QUEUED,
+                    Task.updated_at < now - timedelta(seconds=QUEUED_GRACE_SECONDS),
+                ),
+                and_(
+                    Task.status == TaskStatus.AWAITING_APPROVAL,
+                    newest.c.status != ApprovalStatus.PENDING,
+                    newest.c.decided_at < now - timedelta(seconds=DECIDED_GRACE_SECONDS),
+                ),
+                and_(
+                    Task.status == TaskStatus.RUNNING,
+                    Task.updated_at < now - timedelta(seconds=RUNNING_GRACE_SECONDS),
+                ),
+            )
+        )
+        .limit(RECONCILE_BATCH_SIZE)
+    )
+    with sync_session() as session:
+        rows = session.execute(query).all()
+        session.commit()
+    return rows
+
+
+def reconcile_stuck_tasks() -> int:
+    """Re-enqueue the job of every task whose job looks lost; return how many.
+
+    Covers a crash between committing a task and enqueueing it (stuck `queued`), a
+    decision whose resume was never enqueued (`awaiting_approval` with a decided
+    newest approval), and a segment whose job vanished (`running` past the time
+    limit). It takes no task lock: the jobs themselves are idempotent (task lock,
+    stale-decision check, interrupt ids), and the delivery cap still bounds them.
+    """
+    enqueued = 0
+    for row in _stuck_tasks():
+        try:
+            claimed = get_sync_redis().set(
+                f"reconcile:{row.id}", 1, nx=True, ex=RECONCILE_CLAIM_TTL_SECONDS
+            )
+        except RedisError:
+            logger.warning("reconciler cannot reach Redis; ending this sweep", exc_info=True)
+            break
+        if not claimed:
+            continue
+        decided = row.approval_id is not None and row.approval_status != ApprovalStatus.PENDING
+        try:
+            if decided:
+                resume_task.delay(str(row.id), str(row.approval_id))
+            else:
+                run_task.delay(str(row.id))
+        except Exception:
+            logger.exception("reconciler could not enqueue task %s", row.id)
+            continue
+        enqueued += 1
+        logger.warning(
+            "re-enqueued %s for task %s (status %s)",
+            "resume_task" if decided else "run_task",
+            row.id,
+            row.status,
+        )
+    return enqueued
+
+
+@celery_app.task(name="agentflow.reconcile_stuck_tasks", ignore_result=True)
+def reconcile_task() -> int:
+    return reconcile_stuck_tasks()
 
 
 @setup_logging.connect

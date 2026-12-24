@@ -93,6 +93,11 @@ class ApprovalItem(ApprovalOut):
     recipient_email: str
 
 
+class ApprovalPage(BaseModel):
+    items: list[ApprovalItem]
+    next_cursor: str | None
+
+
 class TaskDetail(TaskOut):
     result: dict[str, Any] | None
     error: str | None

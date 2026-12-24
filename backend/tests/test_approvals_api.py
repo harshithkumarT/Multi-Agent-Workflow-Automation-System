@@ -153,7 +153,7 @@ async def test_another_users_approval_is_404_and_hidden(auth_client, db, enqueue
 
     assert response.status_code == 404
     assert enqueued == []
-    assert (await bob.get("/approvals", params={"status": "pending"})).json() == []
+    assert (await bob.get("/approvals", params={"status": "pending"})).json()["items"] == []
     db.expire_all()
     assert db.get(Approval, approval.id).status == ApprovalStatus.PENDING
 
@@ -174,8 +174,8 @@ async def test_list_returns_the_callers_approvals_with_prompt_and_payload(
     decided_task, decided = await awaiting_task(user, db, enqueued)
     await user.post(f"/approvals/{decided.id}/decision", json={"decision": "rejected"})
 
-    only_pending = (await user.get("/approvals", params={"status": "pending"})).json()
-    everything = (await user.get("/approvals")).json()
+    only_pending = (await user.get("/approvals", params={"status": "pending"})).json()["items"]
+    everything = (await user.get("/approvals")).json()["items"]
 
     [item] = only_pending
     assert item["id"] == str(pending.id)
@@ -210,5 +210,50 @@ async def test_a_broker_failure_reopens_the_approval(auth_client, db, enqueued, 
     assert reopened.status == ApprovalStatus.PENDING
     assert reopened.decided_by is None
 
+    db.expire_all()
+    types = [
+        e.type for e in db.scalars(select(TaskEvent).where(TaskEvent.task_id == approval.task_id))
+    ]
+    assert types[-2:] == ["approval.decided", "approval.reopened"]
+
     monkeypatch.setattr(worker.resume_task, "delay", lambda *a, **k: enqueued.append(a))
     assert (await user.post(url, json={"decision": "approved"})).status_code == 200
+
+
+async def test_a_broker_failure_after_the_decision_was_picked_up_keeps_it(
+    auth_client, db, enqueued, monkeypatch
+):
+    from app import worker
+
+    user = await new_user(auth_client)
+    task_id, approval = await awaiting_task(user, db, enqueued)
+
+    def picked_up_then_broker_down(*args, **kwargs):
+        # The reconciler already started a segment for this decision.
+        db.execute(update(Task).where(Task.id == task_id).values(status=TaskStatus.RUNNING))
+        db.commit()
+        raise ConnectionError("broker unavailable")
+
+    monkeypatch.setattr(worker.resume_task, "delay", picked_up_then_broker_down)
+
+    response = await user.post(f"/approvals/{approval.id}/decision", json={"decision": "approved"})
+
+    assert response.status_code == 200
+    db.expire_all()
+    assert db.get(Approval, approval.id).status == ApprovalStatus.APPROVED
+    types = [e.type for e in db.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id))]
+    assert "approval.reopened" not in types
+
+
+async def test_the_inbox_is_paged_newest_first(auth_client, db, enqueued):
+    user = await new_user(auth_client)
+    ids = [str((await awaiting_task(user, db, enqueued))[1].id) for _ in range(3)]
+
+    first = (await user.get("/approvals", params={"limit": 2})).json()
+    second = (
+        await user.get("/approvals", params={"limit": 2, "cursor": first["next_cursor"]})
+    ).json()
+
+    assert [a["id"] for a in first["items"] + second["items"]] == ids[::-1]
+    assert second["next_cursor"] is None
+    assert (await user.get("/approvals", params={"cursor": "garbage"})).status_code == 422

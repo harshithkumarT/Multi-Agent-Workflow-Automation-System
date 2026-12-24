@@ -273,3 +273,52 @@ async def test_a_broker_failure_fails_the_task_and_frees_the_key(
     retry = await user.post("/tasks", json=BODY, headers=headers)
     assert retry.status_code == 202
     assert retry.json()["id"] != str(task.id)
+
+
+async def test_a_replay_with_a_different_request_is_422(auth_client, db, enqueued):
+    user = await new_user(auth_client)
+    headers = {"Idempotency-Key": "create-2"}
+    first = await user.post("/tasks", json=BODY, headers=headers)
+
+    same = await user.post(
+        "/tasks", json={**BODY, "prompt": f"  {BODY['prompt']} "}, headers=headers
+    )
+    other_prompt = await user.post("/tasks", json={**BODY, "prompt": "else"}, headers=headers)
+    other_recipient = await user.post(
+        "/tasks", json={**BODY, "recipient_email": "else@example.com"}, headers=headers
+    )
+
+    assert same.status_code == 202
+    assert same.json()["id"] == first.json()["id"]
+    for response in (other_prompt, other_recipient):
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Idempotency-Key reused with a different request"}
+    assert len(enqueued) == 1
+
+
+async def test_the_key_is_claimed_briefly_until_the_task_is_committed(
+    auth_client, settings, enqueued, monkeypatch
+):
+    import redis
+
+    from app.routes import tasks as tasks_routes
+
+    user = await new_user(auth_client)
+    real_emit = tasks_routes.emit_event_async
+    ttls = []
+
+    async def emit_checking_the_claim(*args, **kwargs):
+        with redis.Redis.from_url(settings.redis_url) as client:
+            [key] = client.keys("idempotency:*")
+            ttls.append(client.ttl(key))
+        return await real_emit(*args, **kwargs)
+
+    monkeypatch.setattr(tasks_routes, "emit_event_async", emit_checking_the_claim)
+
+    response = await user.post("/tasks", json=BODY, headers={"Idempotency-Key": "k2"})
+
+    assert response.status_code == 202
+    assert 0 < ttls[0] <= 60
+    with redis.Redis.from_url(settings.redis_url) as client:
+        [key] = client.keys("idempotency:*")
+        assert client.ttl(key) > 86000
