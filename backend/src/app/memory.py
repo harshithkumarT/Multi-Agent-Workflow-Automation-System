@@ -14,7 +14,8 @@ from typing import Any, Literal, Protocol
 
 from google import genai
 from google.genai import types
-from sqlalchemy import select, text
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import Select, bindparam, select, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -29,6 +30,7 @@ __all__ = [
     "MemoryStore",
     "PgVectorMemoryStore",
     "get_memory_store",
+    "nearest_query",
     "set_memory_store_for_tests",
 ]
 
@@ -112,6 +114,28 @@ def parse_version(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", version)[:3])
 
 
+def vector_version(session: Session) -> str | None:
+    return session.scalar(text("SELECT extversion FROM pg_extension WHERE extname = 'vector'"))
+
+
+def nearest_query(user_id: uuid.UUID, embedding: list[float], k: int) -> Select[tuple[str]]:
+    """The k memories of `user_id` closest to `embedding`, nearest first."""
+    query_embedding = bindparam("query_embedding", embedding, type_=Vector(EMBEDDING_DIMENSIONS))
+    distance = Memory.embedding.cosine_distance(query_embedding).label("distance")
+    nearest = (
+        select(Memory.content, distance)
+        .where(Memory.user_id == user_id)
+        .order_by(distance)
+        .limit(k)
+        .cte("nearest")
+        .prefix_with("MATERIALIZED")
+    )
+    # relaxed_order may return rows slightly out of order. Materialising the scan
+    # and sorting on `distance + 0` stops Postgres from dropping the re-sort as
+    # redundant (as the pgvector README advises for iterative scans).
+    return select(nearest.c.content).order_by(nearest.c.distance + 0)
+
+
 class PgVectorMemoryStore:
     def __init__(self, embedder: Embedder) -> None:
         self.embedder = embedder
@@ -141,16 +165,7 @@ class PgVectorMemoryStore:
                     # Keep scanning the HNSW graph until k rows survive the user
                     # filter, instead of stopping at ef_search candidates.
                     session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
-                distance = Memory.embedding.cosine_distance(embedding).label("distance")
-                nearest = (
-                    select(Memory.content, distance)
-                    .where(Memory.user_id == user_id)
-                    .order_by(distance)
-                    .limit(k)
-                    .subquery()
-                )
-                # relaxed_order may return rows slightly out of order; re-sort them.
-                rows = session.scalars(select(nearest.c.content).order_by(nearest.c.distance)).all()
+                rows = session.scalars(nearest_query(user_id, embedding, k)).all()
                 session.commit()
             return list(rows)
         except Exception:
@@ -159,9 +174,7 @@ class PgVectorMemoryStore:
 
     def _supports_iterative_scan(self, session: Session) -> bool:
         if self._iterative_scan is None:
-            version = session.scalar(
-                text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
-            )
+            version = vector_version(session)
             self._iterative_scan = (
                 version is not None and parse_version(version) >= ITERATIVE_SCAN_MIN_VERSION
             )

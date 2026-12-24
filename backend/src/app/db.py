@@ -37,6 +37,8 @@ ENGINE_OPTIONS = {
     "pool_pre_ping": True,
     "connect_args": {"connect_timeout": 5},
     "json_serializer": json_dumps,
+    # Bound values (memory text, embeddings, email drafts) stay out of logs and errors.
+    "hide_parameters": True,
 }
 
 

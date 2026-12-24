@@ -24,7 +24,6 @@ os.environ.update(
     SMTP_HOST=os.environ.get("TEST_SMTP_HOST", "localhost"),
     SMTP_PORT="1025",
     SMTP_FROM="agentflow@localhost",
-    EMBEDDING_DIM="768",
 )
 
 import httpx  # noqa: E402

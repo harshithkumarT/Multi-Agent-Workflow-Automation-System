@@ -428,6 +428,17 @@ def test_with_tools_treats_tool_use_failed_as_invalid_output(db, task, settings)
     assert len(llm_calls(db, task)) == 4
 
 
+@pytest.mark.parametrize("arguments", ["[1]", '"x"', "3"])
+def test_with_tools_treats_non_object_arguments_as_malformed(db, task, settings, arguments):
+    stub = StubGroq(tool_completion(arguments), tool_completion('{"query": "ok"}'))
+    assert call_tools(stub, settings, task).tool_calls[0].arguments == {"query": "ok"}
+    assert stub.requests[1]["messages"][-1]["role"] == "user"
+
+    stub = StubGroq(tool_completion(arguments), tool_completion(arguments))
+    with pytest.raises(LLMOutputError, match="malformed tool call"):
+        call_tools(stub, settings, task)
+
+
 def test_fake_llm_with_tools_validates_history_and_normalises_empty_text():
     fake = FakeLLM({"researcher": [ToolTurn(text="", tool_calls=[]), ToolTurn(text="x")]})
     task_id = uuid.uuid4()

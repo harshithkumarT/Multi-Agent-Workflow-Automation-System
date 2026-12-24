@@ -238,6 +238,10 @@ class GroqLLM:
                 if provider_error_code(error) != "tool_use_failed":
                     raise
                 last_error = error
+            except ValidationError as error:
+                # Arguments that are valid JSON but not an object ([1], "x") fail
+                # langchain's AIMessage validation while the reply is parsed.
+                last_error = error
             else:
                 if not reply.invalid_tool_calls:
                     return ToolTurn(

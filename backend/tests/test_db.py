@@ -2,7 +2,14 @@ import psycopg
 import pytest
 from sqlalchemy import text
 
-from app.db import async_session, dispose_engines, psycopg_dsn, sync_session
+from app.db import (
+    async_session,
+    dispose_engines,
+    get_async_engine,
+    get_sync_engine,
+    psycopg_dsn,
+    sync_session,
+)
 from app.models import User
 
 
@@ -71,3 +78,9 @@ async def test_the_client_fixture_cleans_up_database_rows(leaves_no_rows, client
     async with async_session() as session:
         session.add(User(email="leftover@example.com", password_hash="not-a-real-hash"))
         await session.commit()
+
+
+def test_engines_never_log_bound_parameters():
+    # Parameters carry memory text, embeddings and email drafts.
+    assert get_sync_engine().hide_parameters is True
+    assert get_async_engine().sync_engine.hide_parameters is True

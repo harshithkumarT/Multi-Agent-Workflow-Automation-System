@@ -28,7 +28,7 @@ def test_defaults_work_for_local_development(clean_env):
     assert settings.groq_model == "llama-3.3-70b-versatile"
     assert (settings.smtp_host, settings.smtp_port) == ("localhost", 1025)
     assert settings.smtp_from == "agentflow@localhost"
-    assert settings.embedding_dim == 768
+    assert not hasattr(settings, "embedding_dim")
 
 
 @pytest.mark.parametrize("scheme", ["postgres", "postgresql"])
