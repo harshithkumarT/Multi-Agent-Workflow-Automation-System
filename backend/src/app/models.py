@@ -89,7 +89,8 @@ class Base(DeclarativeBase):
         str: Text,
         uuid.UUID: Uuid,
         datetime: DateTime(timezone=True),
-        dict[str, Any]: JSONB,
+        # None is stored as SQL NULL, not as the JSON value 'null'.
+        dict[str, Any]: JSONB(none_as_null=True),
         # Wide enough to keep the cost of a single token exact.
         Decimal: Numeric(18, 10),
     }
@@ -218,7 +219,10 @@ class SideEffect(Base):
     created_at: Mapped[datetime] = created_timestamp()
     completed_at: Mapped[datetime | None]
 
-    __table_args__ = (status_check(SideEffectStatus),)
+    __table_args__ = (
+        status_check(SideEffectStatus),
+        Index("ix_side_effects_task_id", "task_id"),
+    )
 
 
 class LlmCall(Base):
@@ -234,6 +238,8 @@ class LlmCall(Base):
     latency_ms: Mapped[int]
     created_at: Mapped[datetime] = created_timestamp()
 
+    __table_args__ = (Index("ix_llm_calls_task_id", "task_id"),)
+
 
 class Memory(Base):
     __tablename__ = "memories"
@@ -246,6 +252,8 @@ class Memory(Base):
     created_at: Mapped[datetime] = created_timestamp()
 
     __table_args__ = (
+        Index("ix_memories_task_id", "task_id"),
+        Index("ix_memories_user_id", "user_id"),
         Index(
             "ix_memories_embedding",
             "embedding",
