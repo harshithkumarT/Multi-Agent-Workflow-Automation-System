@@ -137,7 +137,7 @@ compiled in), so it is a build argument in `docker-compose.yml`. Behind the edge
 `/api` never reaches Next.js; the rewrite serves `npm run dev` and direct use.
 
 **Email provider.** Without SMTP settings, mail goes to Mailpit (the container
-defaults are in `docker/backend.env`; `backend/.env` is read after it and wins). For
+defaults are in `backend/docker/compose.env`; `backend/.env` is read after it and wins). For
 a real provider, set in `backend/.env`:
 
 ```sh
@@ -310,7 +310,7 @@ Rate limits are per client IP, and `X-Forwarded-For` is a header any client can 
 `TRUSTED_PROXY_COUNT` tells the API how many proxies in front of it set that header;
 at 0 the header is ignored.
 
-In the Compose stack the nginx `edge` (`docker/edge/nginx.conf`) is the only published
+In the Compose stack the nginx `edge` (`backend/docker/edge/nginx.conf`) is the only published
 entry point. It **overwrites** `X-Forwarded-For` with the address that connected to
 it (`$remote_addr`), rather than appending to what the client sent, so a spoofed value
 is discarded. The api runs with `TRUSTED_PROXY_COUNT=1` and therefore counts the real
@@ -367,7 +367,9 @@ Exit status 0 means every row passed and the mean relevance is at least 3.5.
 ## Repository layout
 
 ```
+.gitignore
 docker-compose.yml     the whole stack (plus the backend-dev profile)
+README.md
 backend/
   Dockerfile           production image for migrate, api, worker and beat
   Dockerfile.dev       Linux shell for development commands
@@ -375,13 +377,15 @@ backend/
   src/app/             FastAPI app, Celery worker, LangGraph workflow, tools
   evals/               dataset, runner and judge
   tests/               pytest suite
+  docker/
+    compose.env        container defaults for the backend services (local DB, Mailpit)
+    edge/nginx.conf    the edge (the stack's entry point)
+    postgres/          creates the test database when the local postgres first starts
+  docs/
+    design/            design spec (architecture and decisions)
+    plans/             implementation plan
 frontend/
   Dockerfile           multi-stage Next.js standalone build
   app/                 pages: /login, /register, /tasks, /tasks/[id], /approvals
   components/          task form, timeline, agent graph, approval panel
-docker/edge/           nginx config for the edge (the stack's entry point)
-docker/backend.env     container defaults for the backend services (Mailpit SMTP)
-docker/postgres/       creates the test database on first start
-docs/design/           design spec (architecture and decisions)
-docs/plans/            implementation plan
 ```

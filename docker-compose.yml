@@ -14,7 +14,7 @@ x-backend: &backend
   image: agentflow-backend
   env_file:
     # Container defaults (Mailpit for SMTP), then backend/.env, whose values win.
-    - path: ./docker/backend.env
+    - path: ./backend/docker/compose.env
     - path: ./backend/.env
       required: false
   environment: &backend-environment
@@ -41,7 +41,7 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./docker/postgres/create-test-db.sql:/docker-entrypoint-initdb.d/create-test-db.sql:ro
+      - ./backend/docker/postgres/create-test-db.sql:/docker-entrypoint-initdb.d/create-test-db.sql:ro
     healthcheck:
       # -h forces TCP: the temporary server that runs the init scripts listens
       # only on the Unix socket, so this stays unhealthy until init is done.
@@ -208,11 +208,11 @@ services:
       api:
         condition: service_healthy
 
-  # The single entry point: http://localhost:8080 (docker/edge/nginx.conf).
+  # The single entry point: http://localhost:8080 (backend/docker/edge/nginx.conf).
   edge:
     image: nginx:1.27-alpine
     volumes:
-      - ./docker/edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./backend/docker/edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
