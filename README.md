@@ -21,34 +21,14 @@ Redis, PostgreSQL 17 with pgvector, Groq (LLM), Tavily (web search), Gemini
 
 ## How a request flows
 
-```mermaid
-sequenceDiagram
-    participant B as Browser
-    participant E as nginx (edge)
-    participant F as Next.js (frontend)
-    participant A as FastAPI (api)
-    participant P as PostgreSQL
-    participant R as Redis
-    participant W as Celery worker
-
-    B->>E: GET pages (proxied to Next.js)
-    E->>F: pages
-    B->>E: POST /api/tasks
-    E->>A: POST /tasks (/api removed, X-Forwarded-For set)
-    A->>P: insert task, event task.created
-    A->>R: enqueue run_task(task_id)
-    A-->>B: 202 Accepted
-    W->>R: take run_task
-    W->>P: planner → researcher ⇄ reviewer → executor (checkpoint after every step)
-    W->>P: graph interrupts at approval_gate: approval row, status awaiting_approval
-    Note over W: the job returns; no worker is held while waiting
-    B->>E: GET /api/tasks/{id}/events (SSE, unbuffered, replayed from the events table)
-    B->>E: POST /api/approvals/{id}/decision
-    E->>A: decision (first one wins, 409 for the rest)
-    A->>R: enqueue resume_task(task_id, approval_id)
-    W->>P: resume from the checkpoint → sender (idempotent) → finalize
-    W->>P: event task.completed
-```
+1. The browser loads pages through the nginx edge, which proxies them to Next.js.
+2. The browser sends `POST /api/tasks`. The edge removes `/api`, sets `X-Forwarded-For` and passes it to FastAPI.
+3. FastAPI saves the task and a `task.created` event in PostgreSQL, enqueues `run_task(task_id)` in Redis, and answers `202 Accepted` at once.
+4. A Celery worker takes the job and runs the graph: planner → researcher ⇄ reviewer → executor. State is checkpointed in PostgreSQL after every step.
+5. At `approval_gate` the graph interrupts. The worker writes an approval row, sets the status to `awaiting_approval`, and the job returns. No worker is held while waiting.
+6. The browser follows progress on `GET /api/tasks/{id}/events` (SSE, unbuffered, replayed from the events table).
+7. The human decides with `POST /api/approvals/{id}/decision`. The first decision wins; later ones get 409.
+8. FastAPI enqueues `resume_task(task_id, approval_id)`. A worker resumes from the checkpoint, runs the sender (idempotent) and finalize, and writes `task.completed`.
 
 The workflow graph (fixed in code, displayed by the UI):
 
