@@ -20,6 +20,8 @@ os.environ.update(
     GROQ_API_KEY="",
     GROQ_MODEL="llama-3.3-70b-versatile",
     GEMINI_API_KEY="",
+    GEMINI_MODEL="gemini-3.5-flash-lite",
+    LLM_PROVIDER="auto",
     TAVILY_API_KEY="",
     SMTP_HOST=os.environ.get("TEST_SMTP_HOST", "localhost"),
     SMTP_PORT="1025",
@@ -109,8 +111,12 @@ def db(clean_database):
 
 
 @pytest.fixture
-async def client(settings, clean_database):
+async def client(settings, clean_database, monkeypatch):
     from app.main import app
+
+    # POST /tasks refuses to queue work without a provider key. Not a real key: tests
+    # that run the agents replace the LLM.
+    monkeypatch.setattr(settings, "groq_api_key", "test-key")
 
     require_test_redis(settings.redis_url)
     async with httpx.AsyncClient(

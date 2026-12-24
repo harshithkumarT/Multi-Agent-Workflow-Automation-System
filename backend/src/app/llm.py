@@ -15,6 +15,13 @@ from typing import Any, Protocol
 
 import groq
 import httpx
+import httpx2
+from google.genai import errors as genai_errors
+from langchain_core.exceptions import (
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelPermissionDeniedError,
+)
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -22,6 +29,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import update
@@ -38,13 +46,30 @@ PROVIDER_MAX_RETRIES = 2
 PRICES_PER_MTOK: dict[str, tuple[Decimal, Decimal]] = {
     "llama-3.3-70b-versatile": (Decimal("0.59"), Decimal("0.79")),
     "openai/gpt-oss-120b": (Decimal("0.15"), Decimal("0.75")),
+    "gemini-3.5-flash-lite": (Decimal("0.30"), Decimal("2.50")),
 }
+
+LLM_NOT_CONFIGURED_MESSAGE = (
+    "No AI provider key is configured. Add GROQ_API_KEY or GEMINI_API_KEY to backend/.env "
+    "and restart."
+)
 
 logger = logging.getLogger(__name__)
 
 
 class LLMOutputError(Exception):
     """The model's output did not match the expected structure, even after a retry."""
+
+
+class LLMNotConfigured(Exception):
+    """The chosen provider has no API key."""
+
+    def __init__(self) -> None:
+        super().__init__(LLM_NOT_CONFIGURED_MESSAGE)
+
+
+class LLMAuthError(Exception):
+    """The provider rejected the API key, or the key may not use the model."""
 
 
 @dataclass(frozen=True)
@@ -172,18 +197,37 @@ def parse_structured[T: BaseModel](raw: str | dict | BaseModel, schema: type[T])
     return schema.model_validate(raw)
 
 
-class GroqLLM:
-    def __init__(self, settings: Settings, *, http_client: httpx.Client | None = None) -> None:
-        self.model = settings.groq_model
-        self._chat = ChatGroq(
-            model=settings.groq_model,
-            api_key=settings.groq_api_key,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            max_retries=PROVIDER_MAX_RETRIES,
-            temperature=0,
-            http_client=http_client,
+class ChatModelLLM:
+    """The LLM protocol on top of a LangChain chat model; one subclass per provider.
+
+    `chat` answers freely, `json_chat` is the same model held to JSON output.
+    """
+
+    def __init__(self, model: str, chat: Any, json_chat: Any) -> None:
+        self.model = model
+        self._chat = chat
+        self._json_chat = json_chat
+
+    def _rejected_json(self, error: Exception) -> bool:
+        """Whether the provider itself refused the model's output as invalid JSON."""
+        return False
+
+    def _rejected_tool_call(self, error: Exception) -> bool:
+        """Whether the provider itself refused a tool call the model generated."""
+        return False
+
+    def _malformed_tool_call(self, reply: AIMessage) -> str | None:
+        """What is wrong with the reply's tool calls, if anything."""
+        if not reply.invalid_tool_calls:
+            return None
+        return "; ".join(
+            f"{call.get('name')}: {call.get('error') or 'invalid arguments'}"
+            for call in reply.invalid_tool_calls
         )
-        self._json_chat = self._chat.bind(response_format={"type": "json_object"})
+
+    def _translate(self, error: Exception) -> Exception:
+        """The error to raise for a failed provider call: LLMAuthError, or `error`."""
+        return error
 
     def complete(self, *, agent: str, task_id: uuid.UUID, system: str, user: str) -> str:
         reply = self._invoke(
@@ -202,9 +246,8 @@ class GroqLLM:
         for _attempt in range(2):
             try:
                 reply = self._invoke(self._json_chat, agent, task_id, messages)
-            except groq.BadRequestError as error:
-                # In JSON mode Groq rejects output that is not valid JSON itself.
-                if provider_error_code(error) != "json_validate_failed":
+            except Exception as error:
+                if not self._rejected_json(error):
                     raise
                 last_error = error
                 continue
@@ -233,17 +276,15 @@ class GroqLLM:
         for _attempt in range(2):
             try:
                 reply = self._invoke(chat, agent, task_id, conversation)
-            except groq.BadRequestError as error:
-                # Groq rejects a generated tool call it cannot parse.
-                if provider_error_code(error) != "tool_use_failed":
-                    raise
-                last_error = error
-            except ValidationError as error:
+            except Exception as error:
                 # Arguments that are valid JSON but not an object ([1], "x") fail
                 # langchain's AIMessage validation while the reply is parsed.
+                if not (isinstance(error, ValidationError) or self._rejected_tool_call(error)):
+                    raise
                 last_error = error
             else:
-                if not reply.invalid_tool_calls:
+                last_error = self._malformed_tool_call(reply)
+                if last_error is None:
                     return ToolTurn(
                         text=str(reply.text) or None,
                         tool_calls=[
@@ -251,10 +292,6 @@ class GroqLLM:
                             for call in reply.tool_calls
                         ],
                     )
-                last_error = "; ".join(
-                    f"{call.get('name')}: {call.get('error') or 'invalid arguments'}"
-                    for call in reply.invalid_tool_calls
-                )
             conversation = [*conversation, HumanMessage(tool_retry_message(last_error))]
         raise LLMOutputError(f"{agent}: malformed tool call after a retry: {last_error}") from (
             last_error if isinstance(last_error, Exception) else None
@@ -267,9 +304,12 @@ class GroqLLM:
             started = time.monotonic()
             try:
                 reply: AIMessage = chat.invoke(messages)
-            except Exception:
+            except Exception as error:
                 self._record_failed_call(agent, task_id, started)
-                raise
+                translated = self._translate(error)
+                if translated is error:
+                    raise
+                raise translated from error
             latency_ms = elapsed_ms(started)
             usage = reply.usage_metadata
             if usage is None:
@@ -299,15 +339,91 @@ class GroqLLM:
             logger.exception("could not record failed LLM call")
 
 
+class GroqLLM(ChatModelLLM):
+    def __init__(self, settings: Settings, *, http_client: httpx.Client | None = None) -> None:
+        chat = ChatGroq(
+            model=settings.groq_model,
+            api_key=settings.groq_api_key,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            max_retries=PROVIDER_MAX_RETRIES,
+            temperature=0,
+            http_client=http_client,
+        )
+        json_chat = chat.bind(response_format={"type": "json_object"})
+        super().__init__(settings.groq_model, chat, json_chat)
+
+    def _rejected_json(self, error: Exception) -> bool:
+        return provider_error_code(error) == "json_validate_failed"
+
+    def _rejected_tool_call(self, error: Exception) -> bool:
+        return provider_error_code(error) == "tool_use_failed"
+
+    def _translate(self, error: Exception) -> Exception:
+        if isinstance(error, groq.AuthenticationError | groq.PermissionDeniedError):
+            return LLMAuthError(f"Groq rejected the API key ({error.status_code})")
+        return error
+
+
+class GeminiLLM(ChatModelLLM):
+    """Gemini through the Gemini Developer API (an AI Studio key, not Vertex AI)."""
+
+    # Finish reasons of a reply that holds no usable tool call because the model
+    # generated one the API could not parse or did not expect.
+    BAD_TOOL_CALL_REASONS = frozenset({"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"})
+
+    def __init__(self, settings: Settings, *, transport: Any = None) -> None:
+        # No temperature: the current Flash models use fixed sampling and ignore it.
+        chat = ChatGoogleGenerativeAI(
+            model=settings.gemini_model,
+            api_key=settings.gemini_api_key,
+            vertexai=False,
+            use_interactions_api=False,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            max_retries=PROVIDER_MAX_RETRIES + 1,  # counts attempts, not retries
+            client_args={"transport": transport} if transport is not None else None,
+        )
+        json_chat = chat.bind(response_mime_type="application/json")
+        super().__init__(settings.gemini_model, chat, json_chat)
+
+    def _malformed_tool_call(self, reply: AIMessage) -> str | None:
+        reason = reply.response_metadata.get("finish_reason")
+        if reason in self.BAD_TOOL_CALL_REASONS and not reply.tool_calls:
+            return str(reason)
+        return super()._malformed_tool_call(reply)
+
+    def _translate(self, error: Exception) -> Exception:
+        if isinstance(error, ModelAuthenticationError | ModelPermissionDeniedError) or (
+            # Gemini answers a wrong or expired key with 400, not 401.
+            "API_KEY_INVALID" in {detail.get("reason") for detail in gemini_error_details(error)}
+        ):
+            return LLMAuthError("Gemini rejected the API key")
+        if isinstance(error, httpx.TransportError | httpx2.TransportError):
+            return ModelConnectionError(f"could not reach Gemini: {type(error).__name__}")
+        return error
+
+
 def elapsed_ms(started: float) -> int:
     return round((time.monotonic() - started) * 1000)
 
 
-def provider_error_code(error: groq.APIStatusError) -> str | None:
-    """The `code` of a Groq error body, e.g. "json_validate_failed"."""
+def provider_error_code(error: Exception) -> str | None:
+    """The `code` in the body of a Groq 400, e.g. "json_validate_failed"."""
+    if not isinstance(error, groq.BadRequestError):
+        return None
     body = error.body if isinstance(error.body, dict) else {}
     detail = body.get("error", body)
     return detail.get("code") if isinstance(detail, dict) else None
+
+
+def gemini_error_details(error: BaseException) -> list[dict[str, Any]]:
+    """The `error.details` entries of a Gemini API error (ErrorInfo, RetryInfo, ...)."""
+    # langchain raises its own class from the SDK's error, which holds the body.
+    source = error if isinstance(error, genai_errors.APIError) else error.__cause__
+    if not isinstance(source, genai_errors.APIError) or not isinstance(source.details, dict):
+        return []
+    body = source.details.get("error", source.details)
+    details = body.get("details") if isinstance(body, dict) else None
+    return [d for d in details if isinstance(d, dict)] if isinstance(details, list) else []
 
 
 def openai_tool(spec: ToolSpec) -> dict[str, Any]:
@@ -345,7 +461,7 @@ class FakeLLM:
     `script` maps an agent name to the values its calls return, in order: a str
     for `complete`, a schema instance, dict or JSON string for `structured`, a
     ToolTurn for `with_tools`. A scripted Exception instance is raised instead.
-    `structured` retries once on a validation failure, like GroqLLM.
+    `structured` retries once on a validation failure, like the real clients.
     """
 
     def __init__(self, script: dict[str, list]) -> None:
@@ -380,7 +496,7 @@ class FakeLLM:
         messages: list[dict],
         tools: list[ToolSpec],
     ) -> ToolTurn:
-        # Reject history GroqLLM would reject.
+        # Reject history the real clients would reject.
         [to_langchain(message) for message in messages]
         turn: ToolTurn = self._next(
             "with_tools",
@@ -405,14 +521,29 @@ class FakeLLM:
 _override: LLM | None = None
 
 
+def build_llm(settings: Settings) -> LLM:
+    """The client of the chosen provider; raises LLMNotConfigured if it has no key."""
+    match settings.active_llm_provider:
+        case "groq":
+            return GroqLLM(settings)
+        case "gemini":
+            return GeminiLLM(settings)
+    raise LLMNotConfigured
+
+
 @lru_cache
-def _groq_llm() -> GroqLLM:
+def _provider_llm() -> LLM:
     # One client per process, so its HTTP connection pool is reused.
-    return GroqLLM(get_settings())
+    return build_llm(get_settings())
 
 
 def get_llm() -> LLM:
-    return _override if _override is not None else _groq_llm()
+    return _override if _override is not None else _provider_llm()
+
+
+def llm_configured() -> bool:
+    """Whether get_llm() has a provider to return, without building its client."""
+    return _override is not None or get_settings().active_llm_provider is not None
 
 
 def set_llm_for_tests(llm: LLM | None) -> None:

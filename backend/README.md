@@ -21,7 +21,7 @@ docker compose run --rm --service-ports backend-dev uv run uvicorn app.main:app 
 docker compose run --rm backend-dev uv run celery --workdir src -A app.worker worker --loglevel=INFO
 docker compose run --rm backend-dev uv run celery --workdir src -A app.worker beat --loglevel=INFO
 
-# Evals: real Groq and Tavily calls, so they cost money (see evals/run.py)
+# Evals: real LLM (Groq or Gemini) and Tavily calls, so they cost money (see evals/run.py)
 docker compose run --rm backend-dev uv run python -m evals.run --out evals/results/run.json
 ```
 
@@ -42,6 +42,11 @@ Settings come from the environment and `backend/.env` (`src/app/config.py`). Cop
 `.env.example` to `.env`; it lists every variable. With `APP_ENV=production` the
 app refuses to start unless `JWT_SECRET` is a private value of at least 32
 characters, and the session cookie is marked `Secure`.
+
+The agents run on Groq or Gemini (`src/app/llm.py`). `LLM_PROVIDER=auto` uses Groq when
+`GROQ_API_KEY` is set, otherwise Gemini when `GEMINI_API_KEY` is set; `groq` or `gemini`
+forces one. `GROQ_MODEL` and `GEMINI_MODEL` pick the models. A model missing from
+`PRICES_PER_MTOK` works, but its cost is recorded as 0 with a warning.
 
 Mail goes to Mailpit unless `SMTP_*` are set. For a real provider set `SMTP_HOST`,
 `SMTP_PORT` and `SMTP_FROM`; `SMTP_STARTTLS=true` upgrades the connection with a

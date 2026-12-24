@@ -25,7 +25,7 @@ def test_defaults_work_for_local_development(clean_env):
     assert settings.jwt_secret == "dev-insecure-secret-change-me"
     assert settings.jwt_ttl_minutes == 60
     assert (settings.groq_api_key, settings.gemini_api_key, settings.tavily_api_key) == ("", "", "")
-    assert settings.groq_model == "llama-3.3-70b-versatile"
+    assert settings.groq_model == "openai/gpt-oss-120b"
     assert (settings.smtp_host, settings.smtp_port) == ("localhost", 1025)
     assert settings.smtp_from == "agentflow@localhost"
     assert settings.smtp_starttls is False

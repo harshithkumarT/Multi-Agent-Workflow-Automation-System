@@ -3,7 +3,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
-import groq
 import httpx
 import pytest
 from pydantic import BaseModel
@@ -13,6 +12,7 @@ from app.llm import (
     PRICES_PER_MTOK,
     FakeLLM,
     GroqLLM,
+    LLMAuthError,
     LLMOutputError,
     ToolCall,
     ToolSpec,
@@ -339,7 +339,7 @@ def test_complete_returns_a_plain_str(db, task, settings):
 def test_failed_provider_call_records_a_zero_token_row_and_reraises(db, task, settings):
     stub = StubGroq(httpx.Response(401, json={"error": {"message": "bad key"}}))
 
-    with pytest.raises(groq.AuthenticationError):
+    with pytest.raises(LLMAuthError):
         stub.llm(settings).complete(agent="writer", task_id=task.id, system="s", user="u")
 
     [call] = llm_calls(db, task)
@@ -351,7 +351,7 @@ def test_a_recording_failure_does_not_mask_the_provider_error(settings, caplog):
     # No such task: inserting the failure row violates the foreign key.
     stub = StubGroq(httpx.Response(401, json={"error": {"message": "bad key"}}))
 
-    with pytest.raises(groq.AuthenticationError):
+    with pytest.raises(LLMAuthError):
         stub.llm(settings).complete(agent="writer", task_id=uuid.uuid4(), system="s", user="u")
     assert "could not record failed LLM call" in caplog.text
 
