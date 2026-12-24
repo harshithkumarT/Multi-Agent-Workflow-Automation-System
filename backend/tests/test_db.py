@@ -27,17 +27,16 @@ def test_psycopg_dsn_connects_without_sqlalchemy():
 def test_truncate_clears_data_but_keeps_migration_bookkeeping(db):
     from conftest import truncate_all_tables
 
+    revision = db.scalar(text("SELECT version_num FROM alembic_version"))
     db.execute(text("CREATE TABLE scratch_rows (id serial PRIMARY KEY)"))
-    db.execute(text("CREATE TABLE alembic_version (version_num text)"))
     db.execute(text("INSERT INTO scratch_rows DEFAULT VALUES"))
-    db.execute(text("INSERT INTO alembic_version VALUES ('abc')"))
     db.commit()
     try:
         truncate_all_tables()
 
         assert db.scalar(text("SELECT count(*) FROM scratch_rows")) == 0
-        assert db.scalar(text("SELECT count(*) FROM alembic_version")) == 1
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == revision
     finally:
         db.rollback()
-        db.execute(text("DROP TABLE scratch_rows, alembic_version"))
+        db.execute(text("DROP TABLE scratch_rows"))
         db.commit()

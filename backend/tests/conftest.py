@@ -29,9 +29,11 @@ os.environ.update(
 import httpx  # noqa: E402
 import pytest  # noqa: E402
 import redis  # noqa: E402
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from app.config import Settings, get_settings  # noqa: E402
+from app.config import BACKEND_DIR, Settings, get_settings  # noqa: E402
 from app.db import dispose_engines, sync_session  # noqa: E402
 
 # Tests never read the developer's secrets file.
@@ -48,11 +50,15 @@ if sys.platform == "win32":
         return {"selector": asyncio.SelectorEventLoop}
 
 
+def require_test_database(session) -> None:
+    database = session.scalar(text("SELECT current_database()"))
+    if not database.endswith("_test"):
+        raise RuntimeError(f"refusing to modify non-test database {database!r}")
+
+
 def truncate_all_tables() -> None:
     with sync_session() as session:
-        database = session.scalar(text("SELECT current_database()"))
-        if not database.endswith("_test"):
-            raise RuntimeError(f"refusing to truncate non-test database {database!r}")
+        require_test_database(session)
         tables = session.scalars(
             text(
                 "SELECT quote_ident(tablename) FROM pg_tables "
@@ -63,6 +69,13 @@ def truncate_all_tables() -> None:
         if tables:
             session.execute(text(f"TRUNCATE {', '.join(tables)} RESTART IDENTITY CASCADE"))
             session.commit()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def migrated_database():
+    with sync_session() as session:
+        require_test_database(session)
+    command.upgrade(Config(BACKEND_DIR / "alembic.ini"), "head")
 
 
 @pytest.fixture
