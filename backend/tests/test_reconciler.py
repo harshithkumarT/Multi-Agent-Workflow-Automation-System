@@ -171,3 +171,31 @@ def test_the_sweep_takes_the_longest_stuck_tasks_first(make_task, enqueued, monk
     sweep()
 
     assert enqueued == [("run_task", (str(oldest.id),))]
+
+
+def test_a_task_whose_segment_starts_is_not_failed_by_later_sweeps(
+    db, make_task, enqueued, settings, monkeypatch
+):
+    """A backlogged task may be re-enqueued many times; once a job starts it, it is fine."""
+    from app.worker import MAX_RECONCILES
+
+    stuck = make_task(TaskStatus.QUEUED, updated_seconds_ago=180)
+
+    def sweep_again() -> None:
+        with redis.Redis.from_url(settings.redis_url) as client:
+            client.delete(f"reconcile:{stuck.id}")
+        sweep()
+
+    for _ in range(MAX_RECONCILES):
+        sweep_again()
+    # A job finally starts the segment, which then stalls (the worker dies mid-run).
+    monkeypatch.setattr(runner, "_run_graph", lambda task, resume: task.status.value)
+    assert runner.run_segment(stuck.id) == "running"
+    db.execute(update(Task).where(Task.id == stuck.id).values(updated_at=ago(1100)))
+    db.commit()
+
+    sweep_again()
+
+    db.expire_all()
+    assert db.get(Task, stuck.id).status == TaskStatus.RUNNING
+    assert enqueued == [("run_task", (str(stuck.id),))] * (MAX_RECONCILES + 1)

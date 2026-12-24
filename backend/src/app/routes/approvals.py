@@ -81,7 +81,9 @@ async def decide(
     One statement decides: it locks the caller's task, which must still be awaiting
     approval, and updates the approval only while it is pending. Concurrent
     decisions and a concurrent cancel queue on the task's row lock, so exactly one
-    of them wins and the others find nothing left to change.
+    of them wins and the others find nothing left to change. The row lock is FOR NO
+    KEY UPDATE, so a worker's event insert (KEY SHARE through its foreign key) is not
+    blocked while this transaction waits for the event lock: no deadlock.
     """
     owned_task = (
         select(Task.id)
@@ -91,7 +93,7 @@ async def decide(
             Task.user_id == user.id,
             Task.status == TaskStatus.AWAITING_APPROVAL,
         )
-        .with_for_update(of=Task)
+        .with_for_update(of=Task, key_share=True)
         .cte("owned_task")
     )
     approval = await db.scalar(
@@ -151,7 +153,7 @@ async def _enqueue_resume(approval: Approval, db: DbSession) -> None:
     waiting_task = (
         select(Task.id)
         .where(Task.id == approval.task_id, Task.status == TaskStatus.AWAITING_APPROVAL)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .cte("waiting_task")
     )
     newer = aliased(Approval)

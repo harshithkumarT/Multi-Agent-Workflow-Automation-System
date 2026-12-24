@@ -33,6 +33,7 @@ from app.workflow.runner import (
     TaskBusy,
     current_status,
     fail_task,
+    reconcile_count_key,
     resume_decision,
     run_segment,
     setup_checkpointer,
@@ -272,8 +273,12 @@ def _stuck_tasks() -> list:
 
 
 def _reconcile_count(task_id: uuid.UUID) -> int:
-    """Count one more reconcile of the task; the count lasts a day."""
-    key = f"reconcile-count:{task_id}"
+    """Count one more reconcile of the task; the count lasts a day.
+
+    run_segment resets it whenever a segment starts, so it counts re-enqueues since the
+    task last made progress.
+    """
+    key = reconcile_count_key(task_id)
     redis = get_sync_redis()
     with redis.pipeline(transaction=True) as pipeline:
         pipeline.incr(key)
@@ -290,7 +295,8 @@ def reconcile_stuck_tasks() -> int:
     newest approval), and a segment whose job vanished (`running` past the time
     limit). It takes no task lock: the jobs themselves are idempotent (task lock,
     stale-decision check, interrupt ids), and the delivery cap still bounds them. A
-    task found stuck again after MAX_RECONCILES re-enqueues (within a day) is failed.
+    task found stuck again after MAX_RECONCILES re-enqueues (within a day) with no
+    segment started in between is failed.
     """
     enqueued = 0
     for row in _stuck_tasks():

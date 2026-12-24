@@ -232,11 +232,14 @@ async def cancel_task(task_id: uuid.UUID, user: CurrentUser, db: DbSession) -> T
     """
     # Ownership is part of the locked SELECT (not get_owned_task), so the check and the
     # status change happen under one row lock, ordered against decisions, the worker's
-    # status writes and the sender.
+    # status writes and the sender. FOR NO KEY UPDATE, not FOR UPDATE: an event insert
+    # (another session, holding the task's event lock) takes KEY SHARE on this row
+    # through its foreign key, and FOR UPDATE would block it while this transaction
+    # waits for that event lock in emit_event_async: a deadlock.
     task = await db.scalar(
         select(Task)
         .where(Task.id == task_id, Task.user_id == user.id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     if task is None:

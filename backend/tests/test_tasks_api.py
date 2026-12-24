@@ -386,3 +386,75 @@ async def test_a_broker_failure_after_a_concurrent_cancel_emits_no_failure(
     db.refresh(task)
     assert task.status == TaskStatus.CANCELLED
     assert "task.failed" not in event_types(db, task.id)
+
+
+async def race_with_an_event(db, task_id, request):
+    """Run `request` while another session emits an event for the same task.
+
+    The other session (standing in for a worker's emit_event) takes the task's event
+    lock first; the request then locks the task row and waits for that event lock;
+    and only then does the other session insert its event, whose foreign key needs a
+    KEY SHARE lock on the task row. A request holding FOR UPDATE on the row would
+    block that insert while the insert's session blocks the request: a deadlock.
+    Returns the request's response and any error the event's session hit.
+    """
+    import asyncio
+
+    from sqlalchemy import text
+
+    from app.db import sync_session
+    from app.events import _task_lock, emit_event
+
+    with sync_session() as worker_session:
+        await asyncio.to_thread(worker_session.execute, *_task_lock(task_id))
+        pending = asyncio.create_task(request())
+        for _ in range(100):
+            waiting = db.scalar(
+                text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            )
+            db.commit()
+            if waiting:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("the request never waited for the event lock")
+        error = None
+        try:
+            await asyncio.to_thread(emit_event, worker_session, task_id, "agent.started", "planner")
+        except Exception as caught:  # a DeadlockDetected here is the bug
+            error = caught
+            await asyncio.to_thread(worker_session.rollback)
+        return await pending, error
+
+
+async def test_cancel_and_a_concurrent_event_do_not_deadlock(auth_client, db, enqueued):
+    user = await new_user(auth_client)
+    task_id = uuid.UUID((await user.post("/tasks", json=BODY)).json()["id"])
+    set_status(db, task_id, TaskStatus.RUNNING)
+
+    response, error = await race_with_an_event(
+        db, task_id, lambda: user.post(f"/tasks/{task_id}/cancel")
+    )
+
+    assert error is None
+    assert response.status_code == 200, response.text
+    assert event_types(db, task_id)[-2:] == ["agent.started", "task.cancelled"]
+
+
+async def test_a_decision_and_a_concurrent_event_do_not_deadlock(auth_client, db, enqueued):
+    user = await new_user(auth_client)
+    task_id = uuid.UUID((await user.post("/tasks", json=BODY)).json()["id"])
+    set_status(db, task_id, TaskStatus.AWAITING_APPROVAL)
+    approval = Approval(task_id=task_id, payload={"kind": "send_email"})
+    db.add(approval)
+    db.commit()
+
+    response, error = await race_with_an_event(
+        db,
+        task_id,
+        lambda: user.post(f"/approvals/{approval.id}/decision", json={"decision": "approved"}),
+    )
+
+    assert error is None
+    assert response.status_code == 200, response.text
+    assert event_types(db, task_id)[-2:] == ["agent.started", "approval.decided"]
