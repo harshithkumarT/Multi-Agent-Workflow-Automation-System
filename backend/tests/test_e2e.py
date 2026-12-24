@@ -134,6 +134,12 @@ async def test_register_create_approve_complete_and_replay(client, eager_celery,
         assert decided.status_code == 200, decided.text
 
         done = await wait_for_status(http, task_id, "completed")
+
+        # A repeated click (or a replayed request) finds the approval decided.
+        again = await http.post(
+            f"/approvals/{approval['id']}/decision", json={"decision": "approved"}
+        )
+        assert again.status_code == 409, again.text
         assert done["result"]["report"] == "# Agent frameworks"
         assert done["pending_approval"] is None
 

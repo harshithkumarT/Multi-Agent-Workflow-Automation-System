@@ -28,6 +28,9 @@ def test_defaults_work_for_local_development(clean_env):
     assert settings.groq_model == "llama-3.3-70b-versatile"
     assert (settings.smtp_host, settings.smtp_port) == ("localhost", 1025)
     assert settings.smtp_from == "agentflow@localhost"
+    assert settings.smtp_starttls is False
+    assert settings.smtp_username == ""
+    assert settings.smtp_password.get_secret_value() == ""
     assert not hasattr(settings, "embedding_dim")
 
 
@@ -49,6 +52,20 @@ def test_secrets_are_not_shown_in_repr(clean_env):
 
     assert "gsk-very-secret" not in repr(settings)
     assert settings.jwt_secret not in repr(settings)
+
+
+def test_smtp_credentials_come_from_the_environment_and_stay_hidden(clean_env, monkeypatch):
+    monkeypatch.setenv("SMTP_STARTTLS", "true")
+    monkeypatch.setenv("SMTP_USERNAME", "mailer@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-very-secret")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.smtp_starttls is True
+    assert settings.smtp_username == "mailer@example.com"
+    assert settings.smtp_password.get_secret_value() == "smtp-very-secret"
+    assert "smtp-very-secret" not in repr(settings)
+    assert "smtp-very-secret" not in str(settings.model_dump())
 
 
 def test_the_test_suite_never_reads_the_env_file():

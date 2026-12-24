@@ -2,6 +2,7 @@
 
 import logging
 import smtplib
+import ssl
 from collections.abc import Callable
 from email.message import EmailMessage
 
@@ -37,8 +38,14 @@ def smtp_send(*, to: str, subject: str, body: str, message_id: str) -> None:
     except (smtplib.SMTPException, OSError) as error:
         raise MailError(f"could not send email: {type(error).__name__}: {error}") from error
     try:
+        if settings.smtp_starttls:
+            # Verifies the certificate and the host name; never falls back to plain text.
+            smtp.starttls(context=ssl.create_default_context())
+        if settings.smtp_username:
+            smtp.login(settings.smtp_username, settings.smtp_password.get_secret_value())
         smtp.send_message(message)
     except (smtplib.SMTPException, OSError) as error:
+        # ssl.SSLError is an OSError. Nothing was accepted, so the send can be retried.
         smtp.close()
         raise MailError(f"could not send email: {type(error).__name__}: {error}") from error
     # The server has accepted the message. A failure from here on must not be

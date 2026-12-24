@@ -444,6 +444,19 @@ def test_celery_app_is_configured_for_redelivery():
     assert LLMOutputError not in worker.RETRYABLE_ERRORS
 
 
+def test_unacknowledged_jobs_come_back_soon_after_the_time_limit():
+    from app.worker import celery_app
+
+    conf = celery_app.conf
+    # Redis redelivers an unacknowledged job after the visibility timeout. It must
+    # outlast the hard time limit (or a running job is delivered twice) but not by
+    # much (or a killed worker's job waits an hour, the default).
+    timeout = conf.broker_transport_options["visibility_timeout"]
+    assert conf.task_time_limit < timeout == 1200
+    # On a warm shutdown, running jobs get this long, then are requeued at once.
+    assert 0 < conf.worker_soft_shutdown_timeout == 50
+
+
 def test_resume_job_retries_a_mail_error_and_sends_once(db, task, llm, outbox):
     from app.worker import resume_task, run_task
 
