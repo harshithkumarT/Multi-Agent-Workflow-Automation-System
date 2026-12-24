@@ -1,0 +1,7 @@
+# Keep secrets and host-specific files out of images and the build context.
+.env
+.env.*
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

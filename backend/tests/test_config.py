@@ -49,3 +49,7 @@ def test_secrets_are_not_shown_in_repr(clean_env):
 
     assert "gsk-very-secret" not in repr(settings)
     assert settings.jwt_secret not in repr(settings)
+
+
+def test_the_test_suite_never_reads_the_env_file():
+    assert Settings.model_config["env_file"] is None
