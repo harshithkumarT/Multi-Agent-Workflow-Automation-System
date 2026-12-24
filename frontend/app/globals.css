@@ -21,9 +21,9 @@
 
   --bad: #ff8078;
 
-  /* The public home page is darker than the app. */
-  --home: #0f1214;
-  --home-bar: #161718;
+  /* The public home page: the app's grey, with a slightly darker top bar. */
+  --home: #232323;
+  --home-bar: #1c1c1c;
 }
 
 @theme inline {
