@@ -14,6 +14,7 @@ os.environ.update(
     ),
     REDIS_URL=os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/1"),
     FRONTEND_ORIGIN="http://localhost:3000",
+    PUBLIC_APP_URL="http://localhost:8080",
     JWT_SECRET="test-secret-not-used-anywhere-else",
     JWT_TTL_MINUTES="60",
     TRUSTED_PROXY_COUNT="0",
@@ -171,6 +172,6 @@ def enqueued(monkeypatch):
 
         return record
 
-    monkeypatch.setattr(worker.run_task, "delay", recorder("run_task"))
-    monkeypatch.setattr(worker.resume_task, "delay", recorder("resume_task"))
+    for name in ("run_task", "resume_task", "send_password_reset", "send_password_changed"):
+        monkeypatch.setattr(getattr(worker, name), "delay", recorder(name))
     return calls

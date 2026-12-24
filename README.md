@@ -344,10 +344,19 @@ never loses it. After the task's final event the stream ends, and a reconnect ge
 - **Sessions:** email and password, Argon2 hashes. The JWT goes in an `httpOnly`,
   `SameSite=Lax` cookie (`Secure` in production), first-party because the browser
   only talks to one origin (the edge). Logout revokes the token's id in Redis.
+- **Passwords:** "Forgot password" always answers 202, with the same work for known and
+  unknown addresses, and a Celery job emails the link. Its token is 32 random bytes,
+  works once and expires in 30 minutes; the database stores only its SHA-256, and it
+  never enters the queue or a log. A newer link replaces an older one. A reset or a
+  change ends every session issued before it (the JWT's `iat` against
+  `users.password_changed_at`); a change keeps the current device logged in. Links
+  start with `PUBLIC_APP_URL` (default `http://localhost:8080`).
 - **Ownership:** every task, approval and event query filters by the caller. Another
   user's resource answers **404, never 403**, so ids cannot be probed.
 - **Rate limits** (Redis fixed windows): registration 5 per hour per IP; login 20 per
-  minute per IP and 5 per minute per email; task creation 10 per minute per user.
+  minute per IP and 5 per minute per email; forgotten passwords 3 per hour per email and
+  10 per hour per IP; password changes 5 per 15 minutes per user; task creation 10 per
+  minute per user.
   `POST /tasks` also honours an `Idempotency-Key` header for 24 hours. A user may hold
   at most 5 live event streams at once; a sixth gets 429.
 - **Request size:** bodies over 64 KiB get 413, at the edge for `/api` and in the app,

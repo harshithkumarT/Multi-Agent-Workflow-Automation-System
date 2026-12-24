@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     )
     redis_url: str = Field("redis://localhost:6380/0", repr=False)
     frontend_origin: str = "http://localhost:3000"
+    # Where users open the app; links in emails start with it.
+    public_app_url: str = "http://localhost:8080"
     # Reverse proxies in front of the API that append to X-Forwarded-For. At 0 the
     # header is ignored, because anyone can send it.
     trusted_proxy_count: int = Field(0, ge=0)
@@ -56,6 +58,14 @@ class Settings(BaseSettings):
     smtp_starttls: bool = False
     smtp_username: str = ""
     smtp_password: SecretStr = SecretStr("")
+
+    @field_validator("public_app_url")
+    @classmethod
+    def require_web_url(cls, url: str) -> str:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("PUBLIC_APP_URL must be an http:// or https:// address")
+        return url.rstrip("/")
 
     @field_validator("database_url")
     @classmethod

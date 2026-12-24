@@ -53,6 +53,8 @@ forces one. `GROQ_MODEL` and `GEMINI_MODEL` pick the models. A model missing fro
 Mail goes to Mailpit unless `SMTP_*` are set. For a real provider set `SMTP_HOST`,
 `SMTP_PORT` and `SMTP_FROM`; `SMTP_STARTTLS=true` upgrades the connection with a
 verifying TLS context, and `SMTP_USERNAME`/`SMTP_PASSWORD` log in (`src/app/mailer.py`).
+Password reset emails (`src/app/passwords.py`) link to `PUBLIC_APP_URL`, which must be an
+http(s) address.
 
 ## Production image
 
