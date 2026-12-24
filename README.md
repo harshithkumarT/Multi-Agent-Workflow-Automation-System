@@ -294,9 +294,13 @@ minutes, which it does while it ticks.
 
 A job is acknowledged only when it finishes. Redis redelivers an unacknowledged job
 after the visibility timeout, 20 minutes (above the 15-minute job time limit, so a
-running job is never delivered twice). On `docker compose stop`, the worker gives
-running jobs 50 seconds (`worker_soft_shutdown_timeout`), then requeues the unfinished
-ones at once; the container's 60-second stop grace period leaves room for that.
+running job is never delivered twice). `docker compose stop worker` sends SIGQUIT,
+Celery's cold shutdown: running jobs get 50 seconds (`worker_soft_shutdown_timeout`)
+to finish, then the unfinished ones are cancelled and their messages go straight back
+to the queue, where the next worker picks them up and continues from the checkpoint.
+The container's 60-second stop grace period leaves room for that. (Celery's warm
+shutdown on SIGTERM would wait for jobs with no limit, until Docker's SIGKILL left
+them for the visibility timeout.)
 
 ## Live progress
 

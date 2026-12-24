@@ -453,7 +453,7 @@ def test_unacknowledged_jobs_come_back_soon_after_the_time_limit():
     # much (or a killed worker's job waits an hour, the default).
     timeout = conf.broker_transport_options["visibility_timeout"]
     assert conf.task_time_limit < timeout == 1200
-    # On a warm shutdown, running jobs get this long, then are requeued at once.
+    # On a cold shutdown (SIGQUIT), running jobs get this long, then are requeued at once.
     assert 0 < conf.worker_soft_shutdown_timeout == 50
 
 

@@ -57,9 +57,11 @@ DELIVERY_COUNT_TTL_SECONDS = 24 * 60 * 60
 # a job still running is never delivered twice; well below the 1 h default, so a
 # killed worker's job comes back in about 20 minutes.
 VISIBILITY_TIMEOUT_SECONDS = 1200
-# On a warm shutdown, running jobs get this long to finish; then the worker requeues
-# them at once instead of leaving them for the visibility timeout. Keep it below the
-# container's stop grace period (docker-compose.yml: 60 s).
+# On a cold shutdown (SIGQUIT, which docker-compose.yml sends on stop), running jobs
+# get this long to finish; then the worker cancels the unfinished ones and their
+# messages go back to the queue at once, instead of waiting for the visibility
+# timeout. A warm shutdown (SIGTERM) waits for running jobs without a limit. Keep it
+# below the container's stop grace period (docker-compose.yml: 60 s).
 SOFT_SHUTDOWN_TIMEOUT_SECONDS = 50
 
 RECONCILE_INTERVAL_SECONDS = 60

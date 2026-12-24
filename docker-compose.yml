@@ -148,10 +148,13 @@ services:
     # Prefork pool, four processes. Acks-late, prefetch 1, the visibility timeout and
     # the soft shutdown come from app.worker.
     command: ["celery", "-A", "app.worker", "worker", "--loglevel=INFO", "--concurrency=4"]
-    # On stop, Celery gives running jobs worker_soft_shutdown_timeout (50 s) and then
-    # requeues the unfinished ones; this grace period must be longer than that, or
-    # Docker kills the worker first and those jobs wait for the visibility timeout
-    # (20 min) instead.
+    # SIGQUIT is Celery's cold shutdown: running jobs get worker_soft_shutdown_timeout
+    # (50 s) to finish, then the unfinished ones are cancelled and their messages go
+    # back to the queue at once. Docker's default SIGTERM is a warm shutdown that
+    # waits for jobs with no limit, so Docker's SIGKILL would end it after the grace
+    # period and those jobs would wait for the visibility timeout (20 min). The grace
+    # period must stay longer than the soft shutdown.
+    stop_signal: SIGQUIT
     stop_grace_period: 60s
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.worker inspect ping --destination celery@$$HOSTNAME --timeout 10"]
