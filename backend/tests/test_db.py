@@ -1,4 +1,5 @@
 import psycopg
+import pytest
 from sqlalchemy import text
 
 from app.db import async_session, dispose_engines, psycopg_dsn
@@ -27,7 +28,12 @@ def test_psycopg_dsn_connects_without_sqlalchemy():
 def test_truncate_clears_data_but_keeps_migration_bookkeeping(db):
     from conftest import truncate_all_tables
 
-    revision = db.scalar(text("SELECT version_num FROM alembic_version"))
+    # Normally the migrations own alembic_version; only stand one in if they have not run.
+    stand_in = db.scalar(text("SELECT to_regclass('public.alembic_version') IS NULL"))
+    if stand_in:
+        db.execute(text("CREATE TABLE alembic_version (version_num text)"))
+        db.execute(text("INSERT INTO alembic_version VALUES ('abc')"))
+    versions = db.scalar(text("SELECT count(*) FROM alembic_version"))
     db.execute(text("CREATE TABLE scratch_rows (id serial PRIMARY KEY)"))
     db.execute(text("INSERT INTO scratch_rows DEFAULT VALUES"))
     db.commit()
@@ -35,8 +41,22 @@ def test_truncate_clears_data_but_keeps_migration_bookkeeping(db):
         truncate_all_tables()
 
         assert db.scalar(text("SELECT count(*) FROM scratch_rows")) == 0
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == revision
+        assert db.scalar(text("SELECT count(*) FROM alembic_version")) == versions
     finally:
         db.rollback()
         db.execute(text("DROP TABLE scratch_rows"))
+        if stand_in:
+            db.execute(text("DROP TABLE alembic_version"))
         db.commit()
+
+
+@pytest.mark.parametrize("url", ["redis://localhost:6380/0", "redis://localhost:6380"])
+def test_flushing_the_development_redis_database_is_refused(url):
+    from conftest import require_test_redis
+
+    with pytest.raises(RuntimeError, match="db 0"):
+        require_test_redis(url)
+
+
+def test_the_client_fixture_cleans_up_database_rows(client, request):
+    assert "clean_database" in request.fixturenames

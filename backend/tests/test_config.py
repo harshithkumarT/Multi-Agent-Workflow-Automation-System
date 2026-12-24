@@ -53,3 +53,10 @@ def test_secrets_are_not_shown_in_repr(clean_env):
 
 def test_the_test_suite_never_reads_the_env_file():
     assert Settings.model_config["env_file"] is None
+
+
+def test_a_misspelled_app_env_is_rejected(clean_env, monkeypatch):
+    monkeypatch.setenv("APP_ENV", "prod")
+
+    with pytest.raises(ValidationError, match="app_env"):
+        Settings(_env_file=None)

@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,7 +17,7 @@ class Settings(BaseSettings):
         env_file=BACKEND_DIR / ".env", env_file_encoding="utf-8", extra="ignore"
     )
 
-    app_env: str = "development"
+    app_env: Literal["development", "test", "production"] = "development"
     database_url: str = Field(
         "postgresql+psycopg://agentflow:agentflow@localhost:5433/agentflow", repr=False
     )
