@@ -29,9 +29,11 @@ os.environ.update(
 import httpx  # noqa: E402
 import pytest  # noqa: E402
 import redis  # noqa: E402
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from app.config import Settings, get_settings  # noqa: E402
+from app.config import BACKEND_DIR, Settings, get_settings  # noqa: E402
 from app.db import dispose_engines, sync_session  # noqa: E402
 
 # Tests never read the developer's secrets file.
@@ -48,11 +50,20 @@ if sys.platform == "win32":
         return {"selector": asyncio.SelectorEventLoop}
 
 
+def require_test_database(session) -> None:
+    database = session.scalar(text("SELECT current_database()"))
+    if not database.endswith("_test"):
+        raise RuntimeError(f"refusing to modify non-test database {database!r}")
+
+
+def require_test_redis(url: str) -> None:
+    if redis.connection.parse_url(url).get("db", 0) == 0:
+        raise RuntimeError("refusing to flush Redis db 0; point TEST_REDIS_URL at another db")
+
+
 def truncate_all_tables() -> None:
     with sync_session() as session:
-        database = session.scalar(text("SELECT current_database()"))
-        if not database.endswith("_test"):
-            raise RuntimeError(f"refusing to truncate non-test database {database!r}")
+        require_test_database(session)
         tables = session.scalars(
             text(
                 "SELECT quote_ident(tablename) FROM pg_tables "
@@ -65,22 +76,38 @@ def truncate_all_tables() -> None:
             session.commit()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def migrated_database():
+    with sync_session() as session:
+        require_test_database(session)
+    command.upgrade(Config(BACKEND_DIR / "alembic.ini"), "head")
+
+
 @pytest.fixture
 def settings():
     return get_settings()
 
 
 @pytest.fixture
-def db():
+def clean_database():
+    """Leaves the test database empty after the test."""
     with sync_session() as session:
-        yield session
+        require_test_database(session)
+    yield
     truncate_all_tables()
 
 
 @pytest.fixture
-async def client(settings):
+def db(clean_database):
+    with sync_session() as session:
+        yield session
+
+
+@pytest.fixture
+async def client(settings, clean_database):
     from app.main import app
 
+    require_test_redis(settings.redis_url)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as http_client:
