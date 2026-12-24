@@ -21,6 +21,7 @@ from app.models import (
     TaskEvent,
     TaskStatus,
     User,
+    owned_by_alembic,
 )
 
 
@@ -231,6 +232,6 @@ def test_vector_index_uses_hnsw_cosine(db):
 
 def test_migration_matches_the_models():
     with get_sync_engine().connect() as connection:
-        context = MigrationContext.configure(connection)
+        context = MigrationContext.configure(connection, opts={"include_name": owned_by_alembic})
 
         assert compare_metadata(context, Base.metadata) == []

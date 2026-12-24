@@ -32,6 +32,17 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 # The column width is part of the schema. Changing it needs a migration.
 EMBEDDING_DIMENSIONS = 768
 
+# Created and migrated by LangGraph's Postgres checkpointer, not by Alembic.
+CHECKPOINTER_TABLES = frozenset(
+    {"checkpoints", "checkpoint_blobs", "checkpoint_writes", "checkpoint_migrations"}
+)
+
+
+def owned_by_alembic(name: str | None, type_: str, parent_names: dict) -> bool:
+    """Alembic `include_name` hook: leave the checkpointer's tables to the checkpointer."""
+    table = name if type_ == "table" else parent_names.get("table_name")
+    return table not in CHECKPOINTER_TABLES
+
 
 class TaskStatus(StrEnum):
     QUEUED = "queued"

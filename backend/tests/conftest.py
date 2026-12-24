@@ -83,6 +83,10 @@ def migrated_database():
         require_test_database(session)
     command.upgrade(Config(BACKEND_DIR / "alembic.ini"), "head")
 
+    from app.workflow.runner import setup_checkpointer
+
+    setup_checkpointer()
+
 
 @pytest.fixture
 def settings():
