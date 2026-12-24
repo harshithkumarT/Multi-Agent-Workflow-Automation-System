@@ -1,7 +1,31 @@
-# Local development services. Host ports 5433/6380 avoid clashing with other
-# projects on 5432/6379. Everything is bound to loopback only; the credentials
-# below are for local development and must not be reused anywhere else.
+# The whole stack: `docker compose up --build -d`, then open http://localhost:3000.
+# Host ports 5433/6380 avoid clashing with other projects on 5432/6379. Everything
+# is bound to loopback only; the database credentials below are for this local
+# stack and must not be reused anywhere else.
+#
+# Secrets (GROQ_API_KEY, GEMINI_API_KEY, TAVILY_API_KEY, JWT_SECRET) are read from
+# backend/.env (see backend/.env.example) and are never written here. The service
+# addresses below override that file's localhost values, which are for running on
+# the host.
 name: agentflow
+
+x-backend: &backend
+  build:
+    context: ./backend
+  image: agentflow-backend
+  env_file:
+    - path: ./backend/.env
+      required: false
+  environment: &backend-environment
+    # production refuses to start with a missing or weak JWT_SECRET and marks the
+    # session cookie Secure (browsers accept that on http://localhost only).
+    APP_ENV: ${APP_ENV:-production}
+    DATABASE_URL: postgresql+psycopg://agentflow:agentflow@postgres:5432/agentflow
+    REDIS_URL: redis://redis:6379/0
+    FRONTEND_ORIGIN: http://localhost:3000
+    SMTP_HOST: mailpit
+    SMTP_PORT: "1025"
+  restart: unless-stopped
 
 services:
   postgres:
@@ -71,6 +95,98 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+
+  api:
+    <<: *backend
+    # Migrates, then serves (the image's default command).
+    environment:
+      <<: *backend-environment
+      # Browsers reach the API only through the frontend's /api rewrite, but Next.js
+      # neither adds nor appends X-Forwarded-For when it proxies (it passes on what
+      # the client sent), so the header is not trustworthy here: rate limits count
+      # the frontend's address. Set 1 only behind a proxy that appends the header
+      # and is the only way in (README.md, "Rate limits behind proxies").
+      TRUSTED_PROXY_COUNT: "0"
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+
+  worker:
+    <<: *backend
+    # Prefork pool, four processes. Acks-late and prefetch 1 come from app.worker.
+    command: ["celery", "-A", "app.worker", "worker", "--loglevel=INFO", "--concurrency=4"]
+    # A job may run for task_time_limit (900 s); give in-flight jobs time to finish
+    # (unfinished ones are redelivered anyway, since they are acked late).
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker inspect ping --destination celery@$$HOSTNAME --timeout 10"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 30s
+    depends_on: &after-migrations
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+      # The api container runs the migrations.
+      api:
+        condition: service_healthy
+
+  beat:
+    <<: *backend
+    # Schedules reconcile_stuck_tasks every 60 s. Exactly one beat per deployment,
+    # or every sweep is scheduled twice. The schedule file is scratch state.
+    command: ["celery", "-A", "app.worker", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    deploy:
+      replicas: 1
+    depends_on: *after-migrations
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Baked into the /api rewrite by `next build`.
+        API_URL: http://api:8000
+    image: agentflow-frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/login').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
 
 volumes:
   postgres-data:

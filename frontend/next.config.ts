@@ -5,7 +5,8 @@ import type { NextConfig } from "next";
 const apiUrl = (process.env.API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // .next/standalone: a minimal server.js and only the files it needs (frontend/Dockerfile).
+  output: "standalone",
   experimental: {
     agentFeedback: true,
   },

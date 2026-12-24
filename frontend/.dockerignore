@@ -1,0 +1,14 @@
+# Keep secrets, host builds and dependencies out of the build context; the image
+# installs its own node_modules and builds its own .next.
+.env
+.env.*
+node_modules/
+.next/
+out/
+coverage/
+.git/
+*.tsbuildinfo
+next-env.d.ts
+Dockerfile
+.dockerignore
+npm-debug.log*

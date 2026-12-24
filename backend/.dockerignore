@@ -1,7 +1,13 @@
-# Keep secrets and host-specific files out of images and the build context.
+# Keep secrets, host-specific files and test output out of images and the build context.
 .env
 .env.*
 .venv/
+.git/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+evals/results/
+Dockerfile*
