@@ -6,6 +6,7 @@ from celery.exceptions import Retry
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
 
+from app import locks
 from app.db import get_async_engine, get_sync_engine
 from app.llm import FakeLLM, LLMOutputError, ToolCall, ToolTurn, set_llm_for_tests
 from app.mailer import MailError, set_mailer_for_tests
@@ -522,7 +523,10 @@ def held_lock():
 
     def hold(task_id):
         connection = get_sync_engine().connect().execution_options(isolation_level="AUTOCOMMIT")
-        connection.execute(text("SELECT pg_advisory_lock(hashtext(:key))"), {"key": str(task_id)})
+        connection.execute(
+            text("SELECT pg_advisory_lock(:namespace, hashtext(:key))"),
+            {"namespace": locks.TASK_SEGMENT, "key": str(task_id)},
+        )
         connections.append(connection)
         return connection
 

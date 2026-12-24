@@ -31,6 +31,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app import locks
 from app.db import get_sync_engine, psycopg_dsn, sync_session
 from app.events import emit_event
 from app.llm import LLMOutputError
@@ -104,10 +105,11 @@ USER_ERROR_MESSAGES = {
 NOT_FOUND = "not_found"
 _NOTHING_TO_RUN = object()
 
-_TRY_LOCK = text("SELECT pg_try_advisory_lock(hashtext(:key))")
-_UNLOCK = text("SELECT pg_advisory_unlock(hashtext(:key))")
-_SETUP_LOCK = "SELECT pg_advisory_lock(hashtext('langgraph_checkpointer_setup'))"
-_SETUP_UNLOCK = "SELECT pg_advisory_unlock(hashtext('langgraph_checkpointer_setup'))"
+_TRY_LOCK = text(f"SELECT pg_try_advisory_lock({locks.TASK_SEGMENT}, hashtext(:key))")
+_UNLOCK = text(f"SELECT pg_advisory_unlock({locks.TASK_SEGMENT}, hashtext(:key))")
+_SETUP_KEY = "hashtext('langgraph_checkpointer_setup')"
+_SETUP_LOCK = f"SELECT pg_advisory_lock({locks.CHECKPOINTER_SETUP}, {_SETUP_KEY})"
+_SETUP_UNLOCK = f"SELECT pg_advisory_unlock({locks.CHECKPOINTER_SETUP}, {_SETUP_KEY})"
 
 
 def setup_checkpointer() -> None:
