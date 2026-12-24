@@ -10,9 +10,10 @@ import { TASK_EVENT_TYPES, TERMINAL_EVENT_TYPES, type TaskEvent } from "./types"
 const REOPEN_BASE_MS = 1000;
 const REOPEN_MAX_MS = 30_000;
 
-/** live: events arrive as they happen. reconnecting: not connected, trying again.
+/** connecting: first attempt, not yet open. live: events arrive as they happen.
+ * reconnecting: the connection dropped and is being retried.
  * stopped: nothing more will come (the task ended, the stream is off, or the session ended). */
-export type Connection = "live" | "reconnecting" | "stopped";
+export type Connection = "connecting" | "live" | "reconnecting" | "stopped";
 
 interface Cursor {
   taskId: string;
@@ -58,7 +59,7 @@ export function useTaskEvents(
   const [log, setLog] = useState<Log>({ taskId, events: [], ended: false });
   const [state, setState] = useState<{ taskId: string; connection: Connection }>({
     taskId,
-    connection: "reconnecting",
+    connection: "connecting",
   });
   // Survives the effect re-running (a hidden route becoming visible again), so a new
   // connection resumes after the last event instead of replaying everything.
@@ -101,6 +102,9 @@ export function useTaskEvents(
     };
 
     const scheduleReopen = () => {
+      // A stream opened meanwhile (by `online`, visibility or Retry now) is left alone:
+      // reopening would tear down a healthy connection.
+      if (source && source.readyState !== EventSource.CLOSED) return;
       const delay = Math.min(REOPEN_MAX_MS, REOPEN_BASE_MS * 2 ** failures);
       failures += 1;
       clearTimeout(timer);
@@ -171,7 +175,7 @@ export function useTaskEvents(
       window.removeEventListener("online", reconnectNow);
       document.removeEventListener("visibilitychange", onVisible);
       if (reconnectRef.current === reconnectNow) reconnectRef.current = null;
-      setState({ taskId, connection: "reconnecting" });
+      setState({ taskId, connection: "connecting" });
     };
   }, [taskId, enabled]);
 
@@ -179,7 +183,7 @@ export function useTaskEvents(
 
   const current = log.taskId === taskId ? log : null;
   let connection: Connection =
-    state.taskId === taskId ? state.connection : "reconnecting";
+    state.taskId === taskId ? state.connection : "connecting";
   if (!enabled || current?.ended) connection = "stopped";
   return {
     events: current?.events ?? NO_EVENTS,

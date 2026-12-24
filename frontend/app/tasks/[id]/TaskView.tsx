@@ -66,6 +66,25 @@ function isWebUrl(value: string): boolean {
   }
 }
 
+interface PageNotice {
+  text: string;
+  /** decision: about the approval `approvalId`; conflict: a 409 on it; cancel: the task. */
+  kind: "decision" | "conflict" | "cancel";
+  approvalId: string | null;
+}
+
+/**
+ * Whether a fresh read of the task makes the notice stale. A decision's own transition
+ * (awaiting_approval -> running) keeps it; a new draft to review, or the end of the task
+ * after a decision, replaces it. A 409 notice stays until a new draft appears.
+ */
+function noticeIsStale(notice: PageNotice, task: TaskDetail): boolean {
+  if (notice.kind === "cancel") return false;
+  const pending = task.pending_approval;
+  if (pending && pending.id !== notice.approvalId) return true;
+  return notice.kind === "decision" && !ACTIVE_TASK_STATUSES.includes(task.status);
+}
+
 const asText = (value: unknown): string | null =>
   typeof value === "string" && value !== "" ? value : null;
 
@@ -91,9 +110,10 @@ export default function TaskView({ id }: { id: string }) {
   const { events, connection, retry } = useTaskEvents(id, { enabled: !notFound });
   const [reload, setReload] = useState(0);
   const [pollTick, setPollTick] = useState(0);
-  // A notice belongs to the status it was written for and hides once that changes.
-  const [notice, setNotice] = useState<{ text: string; status: string } | null>(null);
+  const [notice, setNotice] = useState<PageNotice | null>(null);
   const noticeRef = useRef<HTMLParagraphElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const hadNotice = useRef(false);
   const loadedOnce = useRef(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -109,6 +129,7 @@ export default function TaskView({ id }: { id: string }) {
         (detail) => {
           loadedOnce.current = true;
           setTask(detail);
+          setNotice((current) => (current && noticeIsStale(current, detail) ? null : current));
           setLoadError(null);
         },
         (err) => {
@@ -138,14 +159,29 @@ export default function TaskView({ id }: { id: string }) {
     if (approvalKey > 0) notifyApprovalsChanged();
   }, [approvalKey]);
 
-  const shownNotice = notice && notice.status === status ? notice.text : null;
+  // A new notice takes focus. When one goes away while focused, focus moves to the
+  // heading rather than falling back to the document body.
   useEffect(() => {
-    if (notice) noticeRef.current?.focus();
+    if (notice) {
+      noticeRef.current?.focus();
+    } else if (hadNotice.current) {
+      const focused = document.activeElement;
+      if (focused === null || focused === document.body) headingRef.current?.focus();
+    }
+    hadNotice.current = notice !== null;
   }, [notice]);
 
   function onDecided(info?: DecidedInfo) {
     const text = decidedText(info);
-    setNotice(text && status ? { text, status } : null);
+    setNotice(
+      text
+        ? {
+            text,
+            kind: info?.alreadyDecided ? "conflict" : "decision",
+            approvalId: info?.approvalId ?? null,
+          }
+        : null,
+    );
     setReload((n) => n + 1);
   }
 
@@ -154,7 +190,7 @@ export default function TaskView({ id }: { id: string }) {
     setCancelError(null);
     try {
       await api.cancelTask(id);
-      setNotice({ text: "Task cancelled.", status: "cancelled" });
+      setNotice({ text: "Task cancelled.", kind: "cancel", approvalId: null });
       notifyApprovalsChanged();
     } catch (err) {
       setCancelError(
@@ -204,7 +240,9 @@ export default function TaskView({ id }: { id: string }) {
 
       <header className="space-y-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-2xl font-semibold text-slate-900">Task</h1>
+          <h1 ref={headingRef} tabIndex={-1} className="text-2xl font-semibold text-slate-900">
+            Task
+          </h1>
           <div role="status" aria-live="polite">
             <StatusBadge status={task.status} />
           </div>
@@ -212,10 +250,12 @@ export default function TaskView({ id }: { id: string }) {
             <span className="flex items-center gap-2 text-sm text-slate-600">
               {connection === "live"
                 ? "Live updates on"
-                : connection === "reconnecting"
-                  ? "Live updates paused, reconnecting. The status still refreshes every 10 seconds."
-                  : "Live updates stopped. The status still refreshes every 10 seconds."}
-              {connection !== "live" && (
+                : connection === "connecting"
+                  ? "Connecting to live updates…"
+                  : connection === "reconnecting"
+                    ? "Live updates paused, reconnecting. The status still refreshes every 10 seconds."
+                    : "Live updates stopped. The status still refreshes every 10 seconds."}
+              {(connection === "reconnecting" || connection === "stopped") && (
                 <button type="button" onClick={retry} className="font-medium text-blue-700 underline">
                   Retry now
                 </button>
@@ -274,14 +314,14 @@ export default function TaskView({ id }: { id: string }) {
             {cancelError}
           </p>
         )}
-        {shownNotice && (
+        {notice && (
           <p
             ref={noticeRef}
             tabIndex={-1}
             role="status"
             className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900"
           >
-            {shownNotice}
+            {notice.text}
           </p>
         )}
         {loadError !== null && (

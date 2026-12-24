@@ -225,17 +225,31 @@ export function formErrors(
 
 const DEFAULT_AFTER_LOGIN = "/tasks";
 
+const NEXT_BASE = "http://placeholder.invalid";
+
 /**
  * Where to go after logging in: `next` if it is a same-origin path ("/tasks/1"),
- * otherwise the task list. Rejects "//host", and any backslash or control character
- * (browsers read "/\host" and "/<tab>/host" as other origins), and the auth pages.
+ * otherwise the task list. The path is resolved as a browser would, so dot segments
+ * ("/a/..//host", "/%2e//host") cannot turn it into "//host", another origin; a raw
+ * backslash or control character (read as "/" or dropped by browsers) is refused too.
+ * Returns the resolved path, never the raw input.
  */
 export function safeNextPath(next: string | null | undefined): string {
-  if (!next || !next.startsWith("/") || next.startsWith("//") || /[\u0000-\u001f\u007f\\]/.test(next)) {
+  if (!next || !next.startsWith("/") || /[\u0000-\u001f\u007f\\]/.test(next)) {
     return DEFAULT_AFTER_LOGIN;
   }
-  const path = next.split(/[?#]/)[0];
-  return AUTH_PAGES.includes(path) ? DEFAULT_AFTER_LOGIN : next;
+  let url: URL;
+  try {
+    url = new URL(next, NEXT_BASE);
+  } catch {
+    return DEFAULT_AFTER_LOGIN;
+  }
+  const { origin, pathname, search, hash } = url;
+  if (origin !== NEXT_BASE || pathname.startsWith("//") || pathname.includes("\\")) {
+    return DEFAULT_AFTER_LOGIN;
+  }
+  if (AUTH_PAGES.includes(pathname)) return DEFAULT_AFTER_LOGIN;
+  return `${pathname}${search}${hash}`;
 }
 
 /** The login page URL that returns to `path` afterwards. */

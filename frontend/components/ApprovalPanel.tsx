@@ -11,6 +11,8 @@ const MAX_FEEDBACK = 2000;
 type Step = "choose" | "changes" | "confirm-reject";
 
 export interface DecidedInfo {
+  /** The approval this panel decided (or found already decided). */
+  approvalId?: string;
   decision?: Decision;
   /** For changes_requested: false if the request was past the limit and ends the task. */
   withinLimit?: boolean;
@@ -66,13 +68,13 @@ export default function ApprovalPanel({
       });
       setClosed(true);
       notifyApprovalsChanged();
-      onDecided({ decision, withinLimit: canRequestChanges });
+      onDecided({ approvalId: approval.id, decision, withinLimit: canRequestChanges });
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setError("This was already decided");
         setClosed(true);
         notifyApprovalsChanged();
-        onDecided({ alreadyDecided: true });
+        onDecided({ approvalId: approval.id, alreadyDecided: true });
       } else {
         const split = formErrors(err, step === "changes" ? ["feedback"] : []);
         setFeedbackError(split.fields.feedback ?? null);
