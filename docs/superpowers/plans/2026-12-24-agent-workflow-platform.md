@@ -24,7 +24,7 @@
 - Another user's resource returns 404, never 403.
 - The email recipient is read only from `tasks.recipient_email`. No code path may take it from model output.
 - Tests use real PostgreSQL and Redis from Docker Compose, and `FakeLLM`; no test calls a paid API.
-- Commit after each task. End commit messages with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
+- Commit after each task. Commit messages carry no Co-Authored-By trailer or any AI attribution line.
 
 ## Review Focus
 
