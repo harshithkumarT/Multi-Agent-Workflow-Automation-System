@@ -5,7 +5,7 @@ import { ApiError, errorMessage } from "@/lib/api";
 
 export function Loading({ children }: { children: React.ReactNode }) {
   return (
-    <p role="status" className="py-8 text-center text-sm text-slate-600">
+    <p role="status" className="py-16 text-center text-muted">
       {children}
     </p>
   );
@@ -13,9 +13,9 @@ export function Loading({ children }: { children: React.ReactNode }) {
 
 export function Empty({ title, children }: { title: string; children?: React.ReactNode }) {
   return (
-    <div className="rounded-lg border border-dashed border-slate-300 bg-white px-6 py-10 text-center">
-      <p className="font-medium text-slate-900">{title}</p>
-      {children && <div className="mt-1 text-sm text-slate-600">{children}</div>}
+    <div className="border-t border-line py-16 text-center">
+      <p className="font-medium">{title}</p>
+      {children && <div className="mt-1 text-muted">{children}</div>}
     </div>
   );
 }
@@ -29,21 +29,22 @@ export function ErrorNotice({
 }) {
   const unauthenticated = error instanceof ApiError && error.status === 401;
   return (
-    <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
+    <div
+      role="alert"
+      className="callout flex flex-wrap items-center justify-between gap-x-4 text-bad"
+    >
       <p>{errorMessage(error)}</p>
-      <div className="mt-2 flex gap-4">
-        {unauthenticated ? (
-          <Link href="/login" className="font-medium underline">
-            Log in
-          </Link>
-        ) : (
-          onRetry && (
-            <button type="button" onClick={onRetry} className="font-medium underline">
-              Try again
-            </button>
-          )
-        )}
-      </div>
+      {unauthenticated ? (
+        <Link href="/login" className="btn underline">
+          Log in
+        </Link>
+      ) : (
+        onRetry && (
+          <button type="button" onClick={onRetry} className="btn underline">
+            Try again
+          </button>
+        )
+      )}
     </div>
   );
 }

@@ -38,12 +38,20 @@ const STATE_TEXT: Record<NodeState, string> = {
   failed: "Failed",
 };
 
+// The nodes are narrow, so they say "Waiting"; the caption has the full wording.
+const NODE_TEXT: Record<NodeState, string> = {
+  ...STATE_TEXT,
+  done: "✓ Done",
+  waiting: "Waiting",
+  failed: "✕ Failed",
+};
+
 const STATE_CLASS: Record<NodeState, string> = {
-  idle: "border-slate-300 bg-white text-slate-700",
-  active: "border-blue-600 bg-blue-50 text-blue-950 ring-2 ring-blue-300 motion-safe:animate-pulse",
-  done: "border-green-600 bg-green-50 text-green-950",
-  waiting: "border-amber-500 bg-amber-50 text-amber-950 ring-2 ring-amber-300",
-  failed: "border-red-600 bg-red-50 text-red-950",
+  idle: "border-line bg-canvas text-muted",
+  active: "node-active border-accent bg-accent text-on-accent",
+  done: "border-control bg-canvas text-ink",
+  waiting: "border-ink bg-canvas text-ink ring-1 ring-ink",
+  failed: "border-bad bg-canvas text-bad",
 };
 
 // Handles: left/right for the forward path, bottom for the two loops back, top for
@@ -62,10 +70,10 @@ const EDGE_SPECS: EdgeSpec[] = [
   { source: "planner", target: "researcher", sourceHandle: "out", targetHandle: "in" },
   { source: "researcher", target: "reviewer", sourceHandle: "out", targetHandle: "in" },
   { source: "reviewer", target: "researcher", label: "revise", sourceHandle: "loop-out", targetHandle: "loop-in" },
-  { source: "reviewer", target: "executor", label: "approve", sourceHandle: "out", targetHandle: "in" },
+  { source: "reviewer", target: "executor", sourceHandle: "out", targetHandle: "in" },
   { source: "executor", target: "approval_gate", sourceHandle: "out", targetHandle: "in" },
   { source: "approval_gate", target: "executor", label: "changes", sourceHandle: "loop-out", targetHandle: "loop-in" },
-  { source: "approval_gate", target: "sender", label: "approve", sourceHandle: "out", targetHandle: "in" },
+  { source: "approval_gate", target: "sender", sourceHandle: "out", targetHandle: "in" },
   { source: "approval_gate", target: "finalize", label: "reject", sourceHandle: "skip-out", targetHandle: "skip-in" },
   { source: "sender", target: "finalize", sourceHandle: "out", targetHandle: "in" },
 ];
@@ -149,21 +157,21 @@ const hiddenHandle = { opacity: 0, pointerEvents: "none" as const };
 
 function AgentNode({ data }: NodeProps<AgentFlowNode>) {
   return (
-    <div className={`w-36 rounded-lg border-2 px-3 py-2 text-center ${STATE_CLASS[data.state]}`}>
+    <div className={`w-28 rounded-lg border px-2 py-2.5 text-center leading-snug ${STATE_CLASS[data.state]}`}>
       <Handle id="in" type="target" position={Position.Left} isConnectable={false} style={hiddenHandle} />
       <Handle id="out" type="source" position={Position.Right} isConnectable={false} style={hiddenHandle} />
       <Handle id="loop-in" type="target" position={Position.Bottom} isConnectable={false} style={{ ...hiddenHandle, left: "30%" }} />
       <Handle id="loop-out" type="source" position={Position.Bottom} isConnectable={false} style={{ ...hiddenHandle, left: "70%" }} />
       <Handle id="skip-in" type="target" position={Position.Top} isConnectable={false} style={{ ...hiddenHandle, left: "30%" }} />
       <Handle id="skip-out" type="source" position={Position.Top} isConnectable={false} style={{ ...hiddenHandle, left: "70%" }} />
-      <div className="text-sm font-semibold">{data.label}</div>
-      <div className="text-xs">{STATE_TEXT[data.state]}</div>
+      <div className="text-[0.8125rem] font-medium">{data.label}</div>
+      <div className="mt-0.5 text-xs">{NODE_TEXT[data.state]}</div>
     </div>
   );
 }
 
 const NODE_TYPES = { agent: AgentNode };
-const COLUMN = 190;
+const COLUMN = 140;
 
 export default function AgentGraph({ events }: { events: TaskEvent[] }) {
   const graph = useMemo(() => deriveGraphState(events), [events]);
@@ -188,7 +196,7 @@ export default function AgentGraph({ events }: { events: TaskEvent[] }) {
         const id = edgeId(spec.source, spec.target);
         const taken = graph.traversed.has(id);
         const current = id === graph.lastEdge && graph.nodes[spec.target] === "active";
-        const color = taken ? "#1e3a8a" : "#94a3b8";
+        const color = taken ? "var(--ink)" : "var(--control)";
         return {
           id,
           source: spec.source,
@@ -200,9 +208,10 @@ export default function AgentGraph({ events }: { events: TaskEvent[] }) {
           animated: current,
           focusable: false,
           selectable: false,
-          style: { stroke: color, strokeWidth: taken ? 2.5 : 1.5 },
+          style: { stroke: color, strokeWidth: taken ? 1.5 : 1 },
           markerEnd: { type: MarkerType.ArrowClosed, color },
-          labelStyle: { fontSize: 12, fill: "#334155" },
+          labelStyle: { fontSize: 12, fill: "var(--muted)" },
+          labelBgStyle: { fill: "var(--canvas)" },
         };
       }),
     [graph],
@@ -214,14 +223,14 @@ export default function AgentGraph({ events }: { events: TaskEvent[] }) {
         Agent progress:{" "}
         {AGENT_NODES.map((id) => `${AGENT_LABELS[id]}, ${STATE_TEXT[graph.nodes[id]]}`).join("; ")}.
       </figcaption>
-      <div className="overflow-x-auto">
-        <div className="h-64 min-w-[960px]">
+      <div className="agent-graph overflow-x-auto">
+        <div className="h-44 min-w-[56rem]">
           <ReactFlow
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
             fitView
-            fitViewOptions={{ padding: 0.15 }}
+            fitViewOptions={{ padding: 0.02, maxZoom: 1 }}
             nodesDraggable={false}
             nodesConnectable={false}
             nodesFocusable={false}

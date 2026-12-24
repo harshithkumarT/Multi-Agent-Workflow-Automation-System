@@ -6,10 +6,11 @@ import AgentGraph from "@/components/AgentGraph";
 import ApprovalPanel, { type DecidedInfo } from "@/components/ApprovalPanel";
 import Markdown from "@/components/Markdown";
 import { Empty, ErrorNotice, Loading } from "@/components/Notice";
+import RelativeTime from "@/components/RelativeTime";
 import StatusBadge from "@/components/StatusBadge";
 import TaskTimeline from "@/components/TaskTimeline";
 import { api, ApiError, errorMessage, notifyApprovalsChanged } from "@/lib/api";
-import { formatCost, formatCount, formatDateTime } from "@/lib/format";
+import { excerpt, formatCost, formatCount } from "@/lib/format";
 import { useTaskEvents } from "@/lib/useTaskEvents";
 import { ACTIVE_TASK_STATUSES, type TaskDetail, type TaskEvent } from "@/lib/types";
 
@@ -30,6 +31,7 @@ const APPROVAL_EVENTS = new Set(["approval.requested", "approval.decided", "appr
 
 // Event-triggered refetches wait this long, so a burst of events costs one request.
 const REFRESH_DEBOUNCE_MS = 250;
+const HEADING_CHARS = 120;
 // While events are not arriving live, the task is re-read this often.
 const POLL_MS = 10_000;
 
@@ -88,18 +90,21 @@ function noticeIsStale(notice: PageNotice, task: TaskDetail): boolean {
 const asText = (value: unknown): string | null =>
   typeof value === "string" && value !== "" ? value : null;
 
-function Section({
-  title,
-  children,
-}: {
-  title: string;
-  children: React.ReactNode;
-}) {
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section aria-label={title} className="rounded-lg border border-slate-200 bg-white p-5">
-      <h2 className="mb-3 text-lg font-semibold text-slate-900">{title}</h2>
+    <section aria-label={title} className="mt-12 border-t border-line pt-6">
+      <h2 className="section-label mb-5">{title}</h2>
       {children}
     </section>
+  );
+}
+
+function Meta({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex min-w-0 gap-1.5">
+      <dt>{label}</dt>
+      <dd className="min-w-0 break-words text-ink tabular-nums">{children}</dd>
+    </div>
   );
 }
 
@@ -209,11 +214,11 @@ export default function TaskView({ id }: { id: string }) {
   if (task === null) {
     if (loadError === null) return <Loading>Loading task…</Loading>;
     return (
-      <div className="mx-auto max-w-5xl px-4 py-8">
+      <div className="page">
         {notFound ? (
           <Empty title="Task not found">
             It may have been removed, or the link is wrong.{" "}
-            <Link href="/tasks" className="font-medium text-blue-700 underline">
+            <Link href="/tasks" className="link text-ink">
               Back to your tasks
             </Link>
           </Empty>
@@ -231,48 +236,65 @@ export default function TaskView({ id }: { id: string }) {
     ? task.result.sources.filter((source): source is string => typeof source === "string")
     : [];
 
+  // The heading is the request itself, cut to a line or two when it is long.
+  const heading = excerpt(task.prompt, HEADING_CHARS);
+  const headingIsWhole = heading === task.prompt.trim();
+
   return (
-    <div className="mx-auto max-w-5xl space-y-6 px-4 py-8">
-      <p>
-        <Link href="/tasks" className="text-sm font-medium text-blue-700 underline">
-          Back to your tasks
+    <div className="page">
+      <p className="mb-6">
+        <Link
+          href="/tasks"
+          className="-ml-1 inline-flex min-h-10 items-center px-1 text-[0.9375rem] text-muted transition-colors duration-150 hover:text-ink"
+        >
+          <span aria-hidden="true" className="mr-1.5">
+            ←
+          </span>
+          Tasks
         </Link>
       </p>
 
-      <header className="space-y-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 ref={headingRef} tabIndex={-1} className="text-2xl font-semibold text-slate-900">
-            Task
-          </h1>
+      <header>
+        <h1 ref={headingRef} tabIndex={-1} className="title max-w-[40ch]">
+          {heading}
+        </h1>
+        {!headingIsWhole && (
+          <details className="mt-3">
+            <summary className="w-fit py-1 text-[0.9375rem] text-muted">Full request</summary>
+            <p className="mt-2 max-w-[68ch] break-words whitespace-pre-wrap">{task.prompt}</p>
+          </details>
+        )}
+
+        <div className="mt-5 flex min-h-10 flex-wrap items-center gap-x-4 gap-y-2">
           <div role="status" aria-live="polite">
             <StatusBadge status={task.status} />
           </div>
           {active && (
-            <span className="flex items-center gap-2 text-sm text-slate-600">
+            <span className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
               {connection === "live"
-                ? "Live updates on"
+                ? "Live"
                 : connection === "connecting"
                   ? "Connecting to live updates…"
                   : connection === "reconnecting"
-                    ? "Live updates paused, reconnecting. The status still refreshes every 10 seconds."
-                    : "Live updates stopped. The status still refreshes every 10 seconds."}
+                    ? "Reconnecting. Status refreshes every 10 seconds."
+                    : "Live updates stopped. Status refreshes every 10 seconds."}
               {(connection === "reconnecting" || connection === "stopped") && (
-                <button type="button" onClick={retry} className="font-medium text-blue-700 underline">
+                <button type="button" onClick={retry} className="btn btn-quiet text-ink">
                   Retry now
                 </button>
               )}
             </span>
           )}
           {active && (
-            <div className="ml-auto flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1 sm:ml-auto">
               {confirmCancel ? (
                 <>
-                  <span className="text-sm text-slate-800">Cancel this task?</span>
+                  <span className="mr-2 text-[0.9375rem]">Cancel this task?</span>
                   <button
                     type="button"
                     onClick={cancel}
                     disabled={cancelling}
-                    className="rounded bg-red-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-800 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="btn btn-danger btn-danger-confirm"
                   >
                     {cancelling ? "Cancelling…" : "Yes, cancel"}
                   </button>
@@ -280,7 +302,7 @@ export default function TaskView({ id }: { id: string }) {
                     type="button"
                     onClick={() => setConfirmCancel(false)}
                     disabled={cancelling}
-                    className="rounded border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="btn btn-quiet"
                   >
                     Keep running
                   </button>
@@ -289,7 +311,7 @@ export default function TaskView({ id }: { id: string }) {
                 <button
                   type="button"
                   onClick={() => setConfirmCancel(true)}
-                  className="rounded border border-red-600 px-3 py-1.5 text-sm font-medium text-red-800 hover:bg-red-50"
+                  className="btn btn-danger max-sm:-ml-3 sm:-mr-3"
                 >
                   Cancel task
                 </button>
@@ -297,45 +319,42 @@ export default function TaskView({ id }: { id: string }) {
             </div>
           )}
         </div>
-        <p className="whitespace-pre-wrap break-words text-slate-900">{task.prompt}</p>
-        <dl className="flex flex-wrap gap-x-8 gap-y-1 text-sm">
-          <div className="flex gap-2">
-            <dt className="text-slate-600">Email goes to</dt>
-            <dd className="text-slate-900">{task.recipient_email}</dd>
-          </div>
-          <div className="flex gap-2">
-            <dt className="text-slate-600">Submitted</dt>
-            <dd className="text-slate-900">
-              <time dateTime={task.created_at}>{formatDateTime(task.created_at)}</time>
-            </dd>
-          </div>
+
+        <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted">
+          <Meta label="To">{task.recipient_email}</Meta>
+          <Meta label="Submitted">
+            <RelativeTime iso={task.created_at} />
+          </Meta>
+          <Meta label="Cost">{formatCost(task.cost_usd)}</Meta>
+          <Meta label="Tokens">
+            {formatCount(task.total_input_tokens)} in, {formatCount(task.total_output_tokens)} out
+          </Meta>
+          <Meta label="Research revisions">{task.revision_count}</Meta>
         </dl>
+
         {cancelError && (
-          <p role="alert" className="text-sm text-red-700">
+          <p role="alert" className="callout mt-5 text-bad">
             {cancelError}
           </p>
         )}
         {notice && (
-          <p
-            ref={noticeRef}
-            tabIndex={-1}
-            role="status"
-            className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900"
-          >
+          <p ref={noticeRef} tabIndex={-1} role="status" className="callout mt-5">
             {notice.text}
           </p>
         )}
         {loadError !== null && (
-          <p role="alert" className="text-sm text-red-700">
+          <p role="alert" className="callout mt-5 text-bad">
             Could not refresh the task: {errorMessage(loadError)}
           </p>
         )}
       </header>
 
       {task.status === "failed" && (
-        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-900">
-          <p className="font-medium">The task failed.</p>
-          <p className="mt-1 whitespace-pre-wrap break-words">{task.error ?? "No error message was recorded."}</p>
+        <div role="alert" className="callout mt-6">
+          <p className="font-medium text-bad">The task failed.</p>
+          <p className="mt-0.5 whitespace-pre-wrap">
+            {task.error ?? "No error message was recorded."}
+          </p>
         </div>
       )}
 
@@ -350,26 +369,31 @@ export default function TaskView({ id }: { id: string }) {
         />
       )}
 
-      <Section title="Agents">
+      <Section title="Progress">
         <AgentGraph events={events} />
       </Section>
 
       {report && (
         <Section title="Report">
           {emailSubject && (
-            <p className="mb-3 text-sm text-slate-700">
-              <span className="font-medium">Email subject:</span> {emailSubject}
+            <p className="mb-6 text-[0.9375rem] break-words">
+              <span className="text-muted">Email subject:</span> {emailSubject}
             </p>
           )}
           <Markdown>{report}</Markdown>
           {sources.length > 0 && (
-            <>
-              <h3 className="mt-4 text-sm font-semibold text-slate-900">Sources</h3>
-              <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
+            <div className="mt-8 max-w-[68ch] text-[0.9375rem]">
+              <h3 className="section-label">Sources</h3>
+              <ul className="mt-2 space-y-1.5">
                 {sources.map((source) => (
                   <li key={source} className="break-all">
                     {isWebUrl(source) ? (
-                      <a href={source} target="_blank" rel="noopener noreferrer nofollow" className="text-blue-700 underline">
+                      <a
+                        href={source}
+                        target="_blank"
+                        rel="noopener noreferrer nofollow"
+                        className="link"
+                      >
                         {source}
                       </a>
                     ) : (
@@ -378,31 +402,10 @@ export default function TaskView({ id }: { id: string }) {
                   </li>
                 ))}
               </ul>
-            </>
+            </div>
           )}
         </Section>
       )}
-
-      <Section title="Usage">
-        <dl className="grid grid-cols-2 gap-4 text-sm sm:grid-cols-4">
-          <div>
-            <dt className="text-slate-600">Input tokens</dt>
-            <dd className="text-base font-medium tabular-nums text-slate-900">{formatCount(task.total_input_tokens)}</dd>
-          </div>
-          <div>
-            <dt className="text-slate-600">Output tokens</dt>
-            <dd className="text-base font-medium tabular-nums text-slate-900">{formatCount(task.total_output_tokens)}</dd>
-          </div>
-          <div>
-            <dt className="text-slate-600">Cost</dt>
-            <dd className="text-base font-medium tabular-nums text-slate-900">{formatCost(task.cost_usd)}</dd>
-          </div>
-          <div>
-            <dt className="text-slate-600">Research revisions</dt>
-            <dd className="text-base font-medium tabular-nums text-slate-900">{task.revision_count}</dd>
-          </div>
-        </dl>
-      </Section>
 
       <Section title="Timeline">
         <TaskTimeline events={events} />

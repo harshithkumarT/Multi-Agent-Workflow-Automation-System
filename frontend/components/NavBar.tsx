@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { api, APPROVALS_CHANGED, errorMessage, loginUrl, onUnauthorized } from "@/lib/api";
 import type { User } from "@/lib/types";
+import ThemeToggle from "./ThemeToggle";
 
 const AUTH_PAGES = ["/login", "/register"];
 // One page of pending approvals; more than this shows as "100+".
@@ -28,8 +29,10 @@ function NavLink({
     <Link
       href={href}
       aria-current={active ? "page" : undefined}
-      className={`rounded px-3 py-2 text-sm font-medium ${
-        active ? "bg-slate-100 text-slate-900 underline underline-offset-4" : "text-slate-700 hover:bg-slate-50"
+      className={`relative inline-flex min-h-10 items-center px-2 text-[0.9375rem] transition-colors duration-150 sm:px-3 ${
+        active
+          ? "font-medium text-ink after:absolute after:inset-x-2 after:bottom-0.5 after:h-px after:bg-ink sm:after:inset-x-3"
+          : "text-muted hover:text-ink"
       }`}
     >
       {children}
@@ -101,12 +104,12 @@ export default function NavBar() {
     : null;
 
   return (
-    <header className="border-b border-slate-200 bg-white">
+    <header className="border-b border-line">
       <nav
         aria-label="Main"
-        className="mx-auto flex max-w-5xl flex-wrap items-center gap-2 px-4 py-2"
+        className="mx-auto flex min-h-14 max-w-[60rem] flex-wrap items-center gap-x-1 px-5 py-1"
       >
-        <Link href="/tasks" className="mr-4 text-base font-semibold text-slate-900">
+        <Link href="/tasks" className="mr-2 inline-flex min-h-10 items-center font-semibold tracking-tight sm:mr-6">
           AgentFlow
         </Link>
         <NavLink href="/tasks" active={pathname.startsWith("/tasks")}>
@@ -114,31 +117,32 @@ export default function NavBar() {
         </NavLink>
         <NavLink href="/approvals" active={pathname.startsWith("/approvals")}>
           Approvals
-          {pendingLabel !== null && (
-            <span className="ml-2 inline-flex min-w-6 justify-center rounded-full bg-amber-100 px-2 text-xs font-semibold text-amber-900">
+          {pending !== null && pending.count > 0 && (
+            <span className="ml-1.5 inline-flex min-w-5 justify-center rounded-md bg-accent px-1.5 text-xs font-medium leading-5 text-on-accent">
               {pendingLabel}
               <span className="sr-only"> pending</span>
             </span>
           )}
         </NavLink>
-        <div className="ml-auto flex items-center gap-3">
+        <div className="ml-auto flex min-w-0 items-center gap-1">
           {user && (
-            <span className="text-sm text-slate-600">
+            <span className="truncate text-sm text-muted max-md:sr-only">
               <span className="sr-only">Signed in as </span>
               {user.email}
             </span>
           )}
+          <ThemeToggle />
           <button
             type="button"
             onClick={logout}
             disabled={loggingOut}
-            className="rounded border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+            className="btn btn-quiet -mr-3"
           >
             {loggingOut ? "Logging out…" : "Log out"}
           </button>
         </div>
         {logoutError && (
-          <p role="alert" className="w-full text-right text-sm text-red-700">
+          <p role="alert" className="w-full pb-2 text-right text-sm text-bad">
             {logoutError}
           </p>
         )}

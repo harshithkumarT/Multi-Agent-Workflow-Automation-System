@@ -1,29 +1,33 @@
 import type { TaskStatus } from "@/lib/types";
 
-const STYLES: Record<TaskStatus, { label: string; className: string }> = {
-  queued: { label: "Queued", className: "border-slate-300 bg-slate-100 text-slate-800" },
-  running: { label: "Running", className: "border-blue-300 bg-blue-50 text-blue-900" },
+// Told apart by wording, glyph and weight. Only "awaiting approval" is filled: it is the
+// one status that needs the reader. Red is kept for failure.
+const QUIET = "text-muted";
+
+const STYLES: Record<TaskStatus, { label: string; glyph: string; className: string }> = {
+  queued: { label: "Queued", glyph: "○", className: QUIET },
+  running: { label: "Running", glyph: "●", className: "font-medium text-ink" },
   awaiting_approval: {
     label: "Awaiting approval",
-    className: "border-amber-300 bg-amber-50 text-amber-900",
+    glyph: "",
+    className: "rounded-md bg-accent px-2 py-0.5 font-medium text-on-accent",
   },
-  completed: { label: "Completed", className: "border-green-300 bg-green-50 text-green-900" },
-  rejected: { label: "Rejected", className: "border-slate-400 bg-white text-slate-800" },
-  failed: { label: "Failed", className: "border-red-300 bg-red-50 text-red-900" },
-  cancelled: { label: "Cancelled", className: "border-slate-300 bg-white text-slate-700" },
+  completed: { label: "Completed", glyph: "✓", className: "text-ink" },
+  rejected: { label: "Rejected", glyph: "–", className: QUIET },
+  failed: { label: "Failed", glyph: "✕", className: "font-medium text-bad" },
+  cancelled: { label: "Cancelled", glyph: "–", className: QUIET },
 };
 
-export function statusLabel(status: TaskStatus): string {
-  return STYLES[status]?.label ?? status;
-}
-
-/** The task status as text; colour only reinforces it. */
+/** The task status as text; the glyph and weight only reinforce it. */
 export default function StatusBadge({ status }: { status: TaskStatus }) {
-  const style = STYLES[status] ?? { label: status, className: "border-slate-300 bg-white text-slate-800" };
+  const style = STYLES[status] ?? { label: status, glyph: "", className: QUIET };
   return (
-    <span
-      className={`inline-flex items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${style.className}`}
-    >
+    <span className={`inline-flex items-center text-sm whitespace-nowrap ${style.className}`}>
+      {style.glyph && (
+        <span aria-hidden="true" className="mr-1.5 w-3 text-center text-xs">
+          {style.glyph}
+        </span>
+      )}
       <span className="sr-only">Status: </span>
       {style.label}
     </span>

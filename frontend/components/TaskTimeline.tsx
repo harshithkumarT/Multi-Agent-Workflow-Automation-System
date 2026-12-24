@@ -125,32 +125,37 @@ export function describeEvent(event: TaskEvent): Row {
 
 export default function TaskTimeline({ events }: { events: TaskEvent[] }) {
   if (events.length === 0) {
-    return <p className="text-sm text-slate-600">No activity yet.</p>;
+    return <p className="text-muted">No activity yet.</p>;
   }
   return (
-    <ol className="divide-y divide-slate-100">
+    <ol className="ml-1 border-l border-line">
       {events.map((event) => {
         const row = describeEvent(event);
         return (
-          <li key={event.id} className="grid grid-cols-[6.5rem_1fr] gap-3 py-2 text-sm sm:grid-cols-[6.5rem_8rem_1fr]">
-            <time dateTime={event.created_at} className="tabular-nums text-slate-600">
-              {formatTime(event.created_at)}
-            </time>
-            <span className="hidden font-medium text-slate-700 sm:block">{agentLabel(event.agent)}</span>
-            <div className="min-w-0">
-              <p className="text-slate-900">
-                <span className="font-medium text-slate-700 sm:hidden">{agentLabel(event.agent)}: </span>
-                {row.label}
+          <li key={event.id} className="event-in relative pb-5 pl-6 text-[0.9375rem] last:pb-0">
+            <span
+              aria-hidden="true"
+              className="absolute top-2 -left-[4.5px] size-2 rounded-full bg-control ring-4 ring-canvas"
+            />
+            <div className="flex flex-col gap-x-6 sm:flex-row sm:items-baseline sm:justify-between">
+              <p className="min-w-0">{row.label}</p>
+              <p className="shrink-0 text-sm text-muted">
+                {agentLabel(event.agent)}{" "}
+                <time dateTime={event.created_at} className="ml-2 tabular-nums">
+                  {formatTime(event.created_at)}
+                </time>
               </p>
-              {row.detail && (
-                <details className="mt-1">
-                  <summary className="cursor-pointer text-slate-600">{row.detailLabel ?? "Details"}</summary>
-                  <pre className="mt-1 whitespace-pre-wrap break-all rounded bg-slate-50 p-2 font-mono text-xs text-slate-800">
-                    {row.detail}
-                  </pre>
-                </details>
-              )}
             </div>
+            {row.detail && (
+              <details className="text-sm">
+                <summary className="w-fit py-1 text-muted transition-colors duration-150 hover:text-ink">
+                  {row.detailLabel ?? "Details"}
+                </summary>
+                <pre className="mt-1 rounded-lg bg-subtle p-3 font-mono text-[0.8125rem] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
+                  {row.detail}
+                </pre>
+              </details>
+            )}
           </li>
         );
       })}

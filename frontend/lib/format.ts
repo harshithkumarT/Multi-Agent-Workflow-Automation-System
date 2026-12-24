@@ -16,6 +16,7 @@ export function agentLabel(agent: string | null | undefined): string {
 }
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const dateOnly = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 const time = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 
 export function formatDateTime(iso: string): string {
@@ -28,10 +29,31 @@ export function formatTime(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : time.format(date);
 }
 
-/** The first line of `text`, cut to `limit` characters. */
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** "5 min. ago", "yesterday"; the plain date once it is over a week old. */
+export function formatRelative(iso: string): string {
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return iso;
+  // A server clock slightly ahead of this one must not read as the future.
+  const seconds = Math.max(0, (Date.now() - then) / 1000);
+  if (seconds < MINUTE) return "just now";
+  if (seconds < HOUR) return relative.format(-Math.floor(seconds / MINUTE), "minute");
+  if (seconds < DAY) return relative.format(-Math.floor(seconds / HOUR), "hour");
+  if (seconds < 7 * DAY) return relative.format(-Math.floor(seconds / DAY), "day");
+  return dateOnly.format(then);
+}
+
+/** `text` on one line, cut to at most `limit` characters, between words if it can be. */
 export function excerpt(text: string, limit = 140): string {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= limit ? flat : `${flat.slice(0, limit - 1).trimEnd()}…`;
+  if (flat.length <= limit) return flat;
+  const cut = flat.slice(0, limit - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > limit / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
 export function formatCost(usd: string | number): string {

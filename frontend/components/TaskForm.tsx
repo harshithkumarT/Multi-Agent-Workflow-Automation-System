@@ -5,6 +5,11 @@ import { api, formErrors } from "@/lib/api";
 import type { TaskOut } from "@/lib/types";
 
 const MAX_PROMPT = 4000;
+// The counter is shown once the limit is in sight; screen readers always have it.
+const SHOW_COUNT_FROM = 3200;
+
+/** The prompt field, for controls elsewhere on the page that move focus to it. */
+export const PROMPT_FIELD_ID = "new-task-prompt";
 
 export default function TaskForm({ onCreated }: { onCreated(task: TaskOut): void }) {
   const id = useId();
@@ -59,42 +64,42 @@ export default function TaskForm({ onCreated }: { onCreated(task: TaskOut): void
       onSubmit={onSubmit}
       noValidate
       aria-busy={pending}
-      aria-labelledby={`${id}-title`}
-      className="space-y-4 rounded-lg border border-slate-200 bg-white p-5"
+      aria-label="New task"
+      className="space-y-6"
     >
-      <h2 id={`${id}-title`} className="text-lg font-semibold text-slate-900">
-        New task
-      </h2>
       <div>
-        <label htmlFor={`${id}-prompt`} className="block text-sm font-medium text-slate-800">
+        <label htmlFor={PROMPT_FIELD_ID} className="field-label">
           What should the agents do?
         </label>
         <textarea
-          id={`${id}-prompt`}
+          id={PROMPT_FIELD_ID}
           name="prompt"
-          rows={4}
+          rows={5}
           maxLength={MAX_PROMPT}
           value={prompt}
           onChange={(event) => {
             setPrompt(event.target.value);
             edited();
           }}
-          placeholder="For example: Research the three most popular open-source vector databases and email me a comparison."
+          placeholder="Compare the three most popular open-source vector databases and email me a summary."
           aria-invalid={promptError ? true : undefined}
           aria-describedby={`${id}-prompt-count${promptError ? ` ${id}-prompt-error` : ""}`}
-          className="mt-1 block w-full rounded border border-slate-300 px-3 py-2 text-slate-900 aria-invalid:border-red-600"
+          className="field resize-y px-4 py-3 text-lg leading-relaxed"
         />
-        <div className="mt-1 flex justify-between gap-4 text-sm">
-          <span id={`${id}-prompt-error`} className="text-red-700">
+        <div className="flex justify-between gap-4 text-sm">
+          <span id={`${id}-prompt-error`} className={promptError ? "field-error" : undefined}>
             {promptError}
           </span>
-          <span id={`${id}-prompt-count`} className="shrink-0 text-slate-600">
+          <span
+            id={`${id}-prompt-count`}
+            className={prompt.length >= SHOW_COUNT_FROM ? "field-hint shrink-0 tabular-nums" : "sr-only"}
+          >
             {prompt.length} / {MAX_PROMPT} characters
           </span>
         </div>
       </div>
       <div>
-        <label htmlFor={`${id}-recipient`} className="block text-sm font-medium text-slate-800">
+        <label htmlFor={`${id}-recipient`} className="field-label">
           Send the email to
         </label>
         <input
@@ -109,27 +114,26 @@ export default function TaskForm({ onCreated }: { onCreated(task: TaskOut): void
           }}
           aria-invalid={recipientError ? true : undefined}
           aria-describedby={`${id}-recipient-hint${recipientError ? ` ${id}-recipient-error` : ""}`}
-          className="mt-1 block w-full rounded border border-slate-300 px-3 py-2 text-slate-900 aria-invalid:border-red-600"
+          className="field max-w-md"
         />
-        <p id={`${id}-recipient-hint`} className="mt-1 text-sm text-slate-600">
-          Nothing is sent until you approve the draft. The address cannot be changed after you
-          submit.
+        <p id={`${id}-recipient-hint`} className="field-hint">
+          Nothing is sent until you approve it. The address can’t be changed later.
         </p>
         {recipientError && (
-          <p id={`${id}-recipient-error`} className="mt-1 text-sm text-red-700">
+          <p id={`${id}-recipient-error`} className="field-error">
             {recipientError}
           </p>
         )}
       </div>
       {formError && (
-        <p role="alert" className="rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+        <p role="alert" className="callout text-bad">
           {formError}
         </p>
       )}
       <button
         type="submit"
         disabled={pending}
-        className="rounded bg-blue-700 px-4 py-2 font-medium text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-60"
+        className="btn btn-primary"
       >
         {pending ? "Submitting…" : "Submit task"}
       </button>

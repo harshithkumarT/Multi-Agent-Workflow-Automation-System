@@ -9,7 +9,7 @@ type Mode = "login" | "register";
 
 const COPY = {
   login: {
-    title: "Log in to AgentFlow",
+    title: "Log in",
     submit: "Log in",
     pending: "Logging in…",
     switchText: "No account yet?",
@@ -17,7 +17,7 @@ const COPY = {
     switchHref: "/register",
   },
   register: {
-    title: "Create your AgentFlow account",
+    title: "Create an account",
     submit: "Create account",
     pending: "Creating account…",
     switchText: "Already have an account?",
@@ -72,11 +72,12 @@ export default function AuthForm({ mode }: { mode: Mode }) {
   const passwordError = fields.password;
 
   return (
-    <div className="mx-auto w-full max-w-sm px-4 py-16">
-      <h1 className="text-2xl font-semibold text-slate-900">{copy.title}</h1>
-      <form onSubmit={onSubmit} className="mt-8 space-y-5" aria-busy={pending}>
+    <div className="m-auto w-full max-w-[26.25rem] px-5 py-16">
+      <p className="text-muted">AgentFlow</p>
+      <h1 className="title mt-1">{copy.title}</h1>
+      <form onSubmit={onSubmit} className="mt-8 space-y-6" aria-busy={pending}>
         <div>
-          <label htmlFor={`${id}-email`} className="block text-sm font-medium text-slate-800">
+          <label htmlFor={`${id}-email`} className="field-label">
             Email
           </label>
           <input
@@ -89,16 +90,16 @@ export default function AuthForm({ mode }: { mode: Mode }) {
             onChange={(event) => setEmail(event.target.value)}
             aria-invalid={emailError ? true : undefined}
             aria-describedby={emailError ? `${id}-email-error` : undefined}
-            className="mt-1 block w-full rounded border border-slate-300 bg-white px-3 py-2 text-slate-900 aria-invalid:border-red-600"
+            className="field"
           />
           {emailError && (
-            <p id={`${id}-email-error`} className="mt-1 text-sm text-red-700">
+            <p id={`${id}-email-error`} className="field-error">
               {emailError}
             </p>
           )}
         </div>
         <div>
-          <label htmlFor={`${id}-password`} className="block text-sm font-medium text-slate-800">
+          <label htmlFor={`${id}-password`} className="field-label">
             Password
           </label>
           <input
@@ -117,35 +118,35 @@ export default function AuthForm({ mode }: { mode: Mode }) {
                 .filter(Boolean)
                 .join(" ") || undefined
             }
-            className="mt-1 block w-full rounded border border-slate-300 bg-white px-3 py-2 text-slate-900 aria-invalid:border-red-600"
+            className="field"
           />
           {mode === "register" && (
-            <p id={`${id}-password-hint`} className="mt-1 text-sm text-slate-600">
+            <p id={`${id}-password-hint`} className="field-hint">
               At least {MIN_PASSWORD} characters.
             </p>
           )}
           {passwordError && (
-            <p id={`${id}-password-error`} className="mt-1 text-sm text-red-700">
+            <p id={`${id}-password-error`} className="field-error">
               {passwordError}
             </p>
           )}
         </div>
         {formError && (
-          <p role="alert" className="rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+          <p role="alert" className="callout text-bad">
             {formError}
           </p>
         )}
         <button
           type="submit"
           disabled={pending}
-          className="w-full rounded bg-blue-700 px-4 py-2 font-medium text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-60"
+          className="btn btn-primary w-full"
         >
           {pending ? copy.pending : copy.submit}
         </button>
       </form>
-      <p className="mt-6 text-sm text-slate-700">
+      <p className="mt-6 text-[0.9375rem] text-muted">
         {copy.switchText}{" "}
-        <Link href={copy.switchHref} className="font-medium text-blue-700 underline">
+        <Link href={copy.switchHref} className="link text-ink">
           {copy.switchLink}
         </Link>
       </p>
