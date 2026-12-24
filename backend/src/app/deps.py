@@ -1,13 +1,15 @@
 """FastAPI dependencies."""
 
+import uuid
 from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Cookie, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import async_session
-from app.models import User
+from app.models import Task, User
 from app.revocation import is_revoked
 from app.security import InvalidToken, decode_claims
 
@@ -47,3 +49,16 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def get_owned_task(task_id: uuid.UUID, user: CurrentUser, db: DbSession) -> Task:
+    """The caller's task; 404 if it does not exist or belongs to someone else."""
+    task = await db.scalar(select(Task).where(Task.id == task_id, Task.user_id == user.id))
+    # Release the connection: an event stream that follows can stay open for hours.
+    await db.commit()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+OwnedTask = Annotated[Task, Depends(get_owned_task)]

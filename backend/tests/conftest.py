@@ -148,3 +148,21 @@ async def auth_client(client):
     yield log_in
     for user_client in opened:
         await user_client.aclose()
+
+
+@pytest.fixture
+def enqueued(monkeypatch):
+    """Records Celery enqueues instead of sending them: (job name, args) per call."""
+    from app import worker
+
+    calls: list[tuple[str, tuple]] = []
+
+    def recorder(name: str):
+        def record(*args, **kwargs):
+            calls.append((name, args))
+
+        return record
+
+    monkeypatch.setattr(worker.run_task, "delay", recorder("run_task"))
+    monkeypatch.setattr(worker.resume_task, "delay", recorder("resume_task"))
+    return calls

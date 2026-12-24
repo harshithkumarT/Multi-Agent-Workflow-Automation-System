@@ -487,6 +487,9 @@ async def test_cursor_past_the_terminal_event_gets_204(live_server, owner, db):
         {"headers": {"Last-Event-ID": "-1"}},
         {"params": {"after": "abc"}},
         {"params": {"after": "-1"}},
+        # Past the largest bigint, which the event ids are.
+        {"headers": {"Last-Event-ID": str(2**63)}},
+        {"params": {"after": str(2**63)}},
     ],
 )
 async def test_invalid_cursor_is_422(auth_client, db, cursor):
