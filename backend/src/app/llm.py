@@ -8,6 +8,9 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import lru_cache
@@ -131,6 +134,28 @@ def cost_usd(model: str, input_tokens: int, output_tokens: int) -> Decimal:
     )
 
 
+@dataclass(frozen=True)
+class CallUsage:
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: Decimal
+
+
+_collected: ContextVar[list[CallUsage] | None] = ContextVar("collected_usage", default=None)
+
+
+@contextmanager
+def collect_usage() -> Iterator[list[CallUsage]]:
+    """Collect the usage `record_usage` stores inside the block, in this context only."""
+    calls: list[CallUsage] = []
+    token = _collected.set(calls)
+    try:
+        yield calls
+    finally:
+        _collected.reset(token)
+
+
 def record_usage(
     *,
     task_id: uuid.UUID,
@@ -167,6 +192,9 @@ def record_usage(
             )
         )
         session.commit()
+    calls = _collected.get()
+    if calls is not None:
+        calls.append(CallUsage(model, input_tokens, output_tokens, cost))
 
 
 def schema_instructions(schema: type[BaseModel]) -> str:

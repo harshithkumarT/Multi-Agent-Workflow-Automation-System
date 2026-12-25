@@ -1,0 +1,104 @@
+# Render Blueprint for the backend: the API, the Celery worker, the Celery beat
+# scheduler and Redis. PostgreSQL is not created here: DATABASE_URL points at an
+# existing database with pgvector (for example Neon's direct, non-pooled endpoint).
+#
+# In Render: New > Blueprint, pick this repository, and set the Blueprint path to
+# backend/render.yaml. Render then asks for every value marked `sync: false`.
+
+envVarGroups:
+  - name: agentflow-backend
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_STARTTLS
+        value: "true"
+      # postgresql+psycopg://USER:PASSWORD@HOST/DB?sslmode=require (no "-pooler" in HOST)
+      - key: DATABASE_URL
+        sync: false
+      # At least 32 random characters: python -c "import secrets; print(secrets.token_urlsafe(48))"
+      - key: JWT_SECRET
+        sync: false
+      # The frontend's address, for example https://your-app.vercel.app (no trailing slash)
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+
+services:
+  - type: keyvalue
+    name: agentflow-redis
+    region: singapore
+    plan: starter
+    # Durable: the queue holds jobs that have not run yet.
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # reachable only from this account's services
+
+  - type: web
+    name: agentflow-api
+    runtime: docker
+    region: singapore
+    plan: starter
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    # Applies the database migrations before each new version takes traffic.
+    preDeployCommand: alembic upgrade head
+    envVars:
+      - fromGroup: agentflow-backend
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentflow-redis
+          property: connectionString
+
+  - type: worker
+    name: agentflow-worker
+    runtime: docker
+    region: singapore
+    plan: starter
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: celery -A app.worker worker --loglevel=INFO --concurrency=2
+    envVars:
+      - fromGroup: agentflow-backend
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentflow-redis
+          property: connectionString
+
+  - type: worker
+    name: agentflow-beat
+    runtime: docker
+    region: singapore
+    plan: starter
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    # Exactly one instance: two schedulers would enqueue every periodic job twice.
+    numInstances: 1
+    dockerCommand: celery -A app.worker beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+    envVars:
+      - fromGroup: agentflow-backend
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentflow-redis
+          property: connectionString

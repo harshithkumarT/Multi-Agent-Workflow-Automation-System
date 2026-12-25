@@ -27,12 +27,13 @@ from app.events import emit_event
 from app.mailer import send_email
 from app.models import Approval, ApprovalStatus, SideEffect, SideEffectStatus, Task, TaskStatus
 from app.workflow.state import WorkflowState
+from app.workflow.trace import measured, run_metrics
 
 logger = logging.getLogger(__name__)
 
 
 class ApprovalMissing(Exception):
-    """The decision does not match an approved approval of this task."""
+    """The decision does not match an approved send approval of this task."""
 
 
 class TaskCancelled(Exception):
@@ -113,14 +114,17 @@ def approved_approval(session: Session, task_id: uuid.UUID, approval_id: str) ->
         select(Approval).where(
             Approval.id == approval_uuid,
             Approval.task_id == task_id,
+            # An approved answer to a question is not permission to send.
+            Approval.kind == "send_email",
             Approval.status == ApprovalStatus.APPROVED,
         )
     )
     if approval is None:
-        raise ApprovalMissing(f"no approved approval {approval_id} for task {task_id}")
+        raise ApprovalMissing(f"no approved send approval {approval_id} for task {task_id}")
     return approval
 
 
+@measured
 def sender(state: WorkflowState) -> dict:
     decision = state.get("decision") or {}
     if decision.get("status") != "approved":
@@ -150,9 +154,11 @@ def sender(state: WorkflowState) -> dict:
                 session, task_id=task_id, key=key, kind="send_email", action=send
             )
         except TaskCancelled:
-            emit_event(session, task_id, "agent.completed", "sender", {"skipped": "cancelled"})
+            skipped = {"skipped": "cancelled", **run_metrics()}
+            emit_event(session, task_id, "agent.completed", "sender", skipped)
             # finalize sees no send_result; the runner leaves the task cancelled.
             return {"send_result": None}
-        emit_event(session, task_id, "agent.completed", "sender", {"message_id": message_id})
+        completed = {"message_id": message_id, **run_metrics()}
+        emit_event(session, task_id, "agent.completed", "sender", completed)
     # The address stays in side_effects; graph state (and its checkpoints) gets none.
     return {"send_result": {"message_id": result["message_id"]}}

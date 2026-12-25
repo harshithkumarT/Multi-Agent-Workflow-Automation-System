@@ -19,7 +19,14 @@ const STYLES: Record<TaskStatus, { label: string; glyph: string; className: stri
 };
 
 /** The task status as text; the glyph and weight only reinforce it. */
-export default function StatusBadge({ status }: { status: TaskStatus }) {
+export default function StatusBadge({
+  status,
+  needsAnswer = false,
+}: {
+  status: TaskStatus;
+  /** The pending approval is a question from the agents, not a draft to approve. */
+  needsAnswer?: boolean;
+}) {
   const style = STYLES[status] ?? { label: status, glyph: "", className: QUIET };
   return (
     <span className={`inline-flex items-center text-sm whitespace-nowrap ${style.className}`}>
@@ -29,7 +36,7 @@ export default function StatusBadge({ status }: { status: TaskStatus }) {
         </span>
       )}
       <span className="sr-only">Status: </span>
-      {style.label}
+      {needsAnswer && status === "awaiting_approval" ? "Needs your answer" : style.label}
     </span>
   );
 }

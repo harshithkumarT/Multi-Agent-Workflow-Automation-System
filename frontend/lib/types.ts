@@ -53,19 +53,28 @@ export interface TaskPage {
   next_cursor: string | null;
 }
 
-/** What the approval gate shows the approver: the draft exactly as it will be sent. */
+/** send_email: approve the draft. clarification: answer the planner's question. */
+export type ApprovalKind = "send_email" | "clarification";
+
+/** What the human is shown. For send_email, the draft exactly as it will be sent and what
+ * the agents were unsure about; for clarification, the question and the plan so far.
+ * Approvals from before a field existed do not have it. */
 export interface ApprovalPayload {
   kind?: string;
   report?: string;
   email_subject?: string;
   email_body?: string;
+  concerns?: { source: "reviewer" | "researcher" | "executor"; text: string }[];
+  question?: string;
+  plan?: string[];
+  assumptions?: string[];
   [key: string]: unknown;
 }
 
 export interface ApprovalOut {
   id: string;
   task_id: string;
-  kind: string;
+  kind: ApprovalKind;
   payload: ApprovalPayload;
   status: ApprovalStatus;
   feedback: string | null;
@@ -116,6 +125,9 @@ export const TASK_EVENT_TYPES = [
   "task.started",
   "agent.started",
   "agent.completed",
+  "agent.note",
+  "memory.recalled",
+  "memory.saved",
   "tool.called",
   "tool.result",
   "review.verdict",

@@ -162,6 +162,7 @@ def test_happy_path_stops_at_the_approval_gate(run, db, task):
         "email_subject": "Agent frameworks 1",
         "email_body": "Hi, here is the comparison (1).",
         "report": "# Report 1\nLangGraph vs CrewAI.",
+        "concerns": [],
     }
     values = snapshot.values
     assert values["plan"] == plan().steps
@@ -337,7 +338,7 @@ def test_injected_instructions_stay_inside_untrusted_content(run, tool_results):
     result = graph.invoke(state, config)
 
     [interrupt] = result["__interrupt__"]
-    assert set(interrupt.value) == {"kind", "email_subject", "email_body", "report"}
+    assert set(interrupt.value) == {"kind", "email_subject", "email_body", "report", "concerns"}
     assert "recipient" not in str(interrupt.value).lower()
     [executor_prompt] = prompts_for(llm, "executor")
     assert INJECTION in executor_prompt

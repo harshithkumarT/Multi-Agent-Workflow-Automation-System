@@ -1,26 +1,14 @@
 "use client";
 
 import { useId, useState } from "react";
-import { api, ApiError, formErrors, notifyApprovalsChanged } from "@/lib/api";
-import { formatDateTime } from "@/lib/format";
+import { agentLabel, formatDateTime } from "@/lib/format";
+import { concernsOf } from "@/lib/payload";
 import type { ApprovalOut, Decision } from "@/lib/types";
+import { type DecidedInfo, useDecision } from "@/lib/useDecision";
+import FeedbackField from "./FeedbackField";
 import Markdown from "./Markdown";
 
-const MAX_FEEDBACK = 2000;
-// The counter is shown once the limit is in sight; screen readers always have it.
-const SHOW_COUNT_FROM = 1600;
-
 type Step = "choose" | "changes" | "confirm-reject";
-
-export interface DecidedInfo {
-  /** The approval this panel decided (or found already decided). */
-  approvalId?: string;
-  decision?: Decision;
-  /** For changes_requested: false if the request was past the limit and ends the task. */
-  withinLimit?: boolean;
-  /** Someone (or something) decided first: the panel's approval is no longer pending. */
-  alreadyDecided?: boolean;
-}
 
 export default function ApprovalPanel({
   approval,
@@ -40,51 +28,30 @@ export default function ApprovalPanel({
   const id = useId();
   const [step, setStep] = useState<Step>("choose");
   const [feedback, setFeedback] = useState("");
-  const [inFlight, setInFlight] = useState<Decision | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [closed, setClosed] = useState(false);
+  const { decide: send, inFlight, busy, error, feedbackError, setFeedbackError } = useDecision(
+    approval,
+    onDecided,
+  );
 
   // Model-written: render only what is really text.
   const text = (value: unknown) => (typeof value === "string" ? value : "");
   const subject = text(approval.payload.email_subject);
   const body = text(approval.payload.email_body);
   const report = text(approval.payload.report);
-  const busy = inFlight !== null || closed;
+  const concerns = concernsOf(approval.payload);
   const remaining = maxChangeRequests - changeRequestCount;
   const canRequestChanges = remaining > 0;
 
-  async function decide(decision: Decision) {
-    setError(null);
-    setFeedbackError(null);
+  function decide(decision: Decision) {
     const feedbackText = feedback.trim();
     if (decision === "changes_requested" && !feedbackText) {
       setFeedbackError("Describe the changes you want.");
       return;
     }
-    setInFlight(decision);
-    try {
-      await api.decideApproval(approval.id, {
-        decision,
-        feedback: decision === "changes_requested" ? feedbackText : null,
-      });
-      setClosed(true);
-      notifyApprovalsChanged();
-      onDecided({ approvalId: approval.id, decision, withinLimit: canRequestChanges });
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setError("This was already decided");
-        setClosed(true);
-        notifyApprovalsChanged();
-        onDecided({ approvalId: approval.id, alreadyDecided: true });
-      } else {
-        const split = formErrors(err, step === "changes" ? ["feedback"] : []);
-        setFeedbackError(split.fields.feedback ?? null);
-        setError(split.formError);
-      }
-    } finally {
-      setInFlight(null);
-    }
+    send(decision, decision === "changes_requested" ? feedbackText : null, {
+      feedbackShown: step === "changes",
+      withinLimit: canRequestChanges,
+    });
   }
 
   return (
@@ -126,41 +93,37 @@ export default function ApprovalPanel({
         </details>
       )}
 
+      {concerns.length > 0 && (
+        <section aria-labelledby={`${id}-concerns`} className="mt-6 border-t border-line pt-5">
+          <h3 id={`${id}-concerns`} className="font-medium">
+            What the agents were unsure about
+          </h3>
+          <ul className="mt-3 max-w-[68ch] space-y-3 text-[0.9375rem]">
+            {concerns.map((concern, index) => (
+              <li key={index} className="border-l border-control pl-4">
+                <p className="break-words whitespace-pre-wrap">{concern.text}</p>
+                {concern.source && (
+                  <p className="text-sm text-muted">
+                    Raised by the {agentLabel(concern.source).toLowerCase()}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <div className="mt-6 border-t border-line pt-6">
         {step === "changes" && (
-          <div className="mb-5 max-w-[68ch]">
-            <label htmlFor={`${id}-feedback`} className="field-label">
-              What should change? (required)
-            </label>
-            <textarea
-              id={`${id}-feedback`}
-              rows={4}
-              required
-              maxLength={MAX_FEEDBACK}
-              value={feedback}
-              onChange={(event) => setFeedback(event.target.value)}
-              disabled={busy}
-              aria-invalid={feedbackError ? true : undefined}
-              aria-describedby={`${id}-feedback-count${feedbackError ? ` ${id}-feedback-error` : ""}`}
-              className="field resize-y"
-            />
-            <div className="flex justify-between gap-4 text-sm">
-              <span
-                id={`${id}-feedback-error`}
-                className={feedbackError ? "field-error" : undefined}
-              >
-                {feedbackError}
-              </span>
-              <span
-                id={`${id}-feedback-count`}
-                className={
-                  feedback.length >= SHOW_COUNT_FROM ? "field-hint shrink-0 tabular-nums" : "sr-only"
-                }
-              >
-                {feedback.length} / {MAX_FEEDBACK} characters
-              </span>
-            </div>
-          </div>
+          <FeedbackField
+            id={`${id}-feedback`}
+            label="What should change? (required)"
+            value={feedback}
+            onChange={setFeedback}
+            required
+            disabled={busy}
+            error={feedbackError}
+          />
         )}
 
         {step === "confirm-reject" && (

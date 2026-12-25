@@ -2,10 +2,11 @@
 
 export const AGENT_LABELS: Record<string, string> = {
   planner: "Planner",
+  clarify_gate: "Question",
   researcher: "Researcher",
   reviewer: "Reviewer",
   executor: "Executor",
-  approval_gate: "Approval gate",
+  approval_gate: "Approval",
   sender: "Sender",
   finalize: "Finalize",
 };
@@ -64,4 +65,17 @@ export function formatCost(usd: string | number): string {
 
 export function formatCount(value: number): string {
   return value.toLocaleString();
+}
+
+export function plural(count: number, word: string): string {
+  return `${formatCount(count)} ${word}${count === 1 ? "" : "s"}`;
+}
+
+/** "240 ms", "12.4 s", "2 min 5 s". */
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  // Rounded first, so 59.96 s becomes "1 min 0 s" and never "60.0 s".
+  if (Math.round(ms / 100) < 600) return `${(ms / 1000).toFixed(1)} s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
 }

@@ -120,6 +120,16 @@ def test_evaluate_stops_at_the_approval_gate_and_sends_nothing(db, outbox):
     assert db.scalars(select(Memory)).all() == []
 
 
+def test_a_clarifying_question_is_passed_over_and_the_row_still_scored(db, outbox):
+    fake = script(["alpha beta"], [scores()])
+    fake["planner"] = [Plan(steps=["search"], clarifying_question="Which one?")]
+
+    [row] = run.evaluate(ROWS[:1], FakeLLM(fake)).rows
+
+    assert row.error is None and row.scores is not None
+    assert outbox == []
+
+
 def test_eval_tasks_belong_to_one_eval_user_and_are_never_picked_up(db, monkeypatch):
     llm = FakeLLM(script(["alpha", "beta"] * 2, [scores() for _ in range(4)]))
     run.evaluate(ROWS, FakeLLM(script(["a", "b"], [scores(), scores()])))

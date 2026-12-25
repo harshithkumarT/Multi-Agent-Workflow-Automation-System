@@ -1,7 +1,8 @@
 """Run one segment of a task's workflow: from where its checkpoint stands to the next pause.
 
-A segment ends at the approval gate (the task waits for a human, holding no worker)
-or at the end of the graph. Each segment is a Celery job; see app.worker.
+A segment ends at a gate (the planner's question or the send approval: the task waits
+for a human, holding no worker) or at the end of the graph. Each
+segment is a Celery job; see app.worker.
 
 Safety on redelivery and concurrency:
 - A session-level advisory lock on the task is held for the whole segment, so two
@@ -210,7 +211,7 @@ def run_segment(
 ) -> str:
     """Run the task's graph to its next pause or its end; return the task's status.
 
-    `resume` is the human decision to answer the approval gate with. On a retryable
+    `resume` is the human decision to answer the gate the task is paused at with. On a retryable
     error the exception propagates and the task stays `running`, unless
     `final_attempt` is set, in which case the task is marked `failed` first.
     Raises TaskBusy if another job holds the task and this one still has work to do.
@@ -398,7 +399,12 @@ def _answers(resume: dict, interrupt_id: str) -> bool:
 
 
 def _pause(task_id: uuid.UUID, values: dict, interrupt: Interrupt) -> str:
-    draft = interrupt.value
+    asked = interrupt.value
+    kind = asked["kind"]
+    if kind == "clarification":
+        gate, details = "clarify_gate", {"question": asked["question"]}
+    else:
+        gate, details = "approval_gate", {"concerns": len(asked.get("concerns", []))}
     with sync_session() as session:
         moved = session.execute(
             update(Task)
@@ -409,16 +415,16 @@ def _pause(task_id: uuid.UUID, values: dict, interrupt: Interrupt) -> str:
         if moved is None:
             session.rollback()
             return current_status(task_id)
-        # The draft exactly as the graph will send it once approved.
-        approval = Approval(task_id=task_id, payload=draft, interrupt_id=interrupt.id)
+        # For a send, the draft exactly as the graph will send it once approved.
+        approval = Approval(task_id=task_id, kind=kind, payload=asked, interrupt_id=interrupt.id)
         session.add(approval)
         session.flush()
         emit_event(
             session,
             task_id,
             "approval.requested",
-            "approval_gate",
-            {"approval_id": str(approval.id), "kind": draft.get("kind")},
+            gate,
+            {"approval_id": str(approval.id), "kind": kind, **details},
         )
     return TaskStatus.AWAITING_APPROVAL.value
 
