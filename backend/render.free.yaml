@@ -1,0 +1,72 @@
+# Render Blueprint for the free plan: one web service that runs the API, the Celery
+# worker and the beat scheduler together (scripts/run-all.sh), plus a free Key Value
+# instance. PostgreSQL is not created here: DATABASE_URL points at an existing
+# database with pgvector (for example Neon's free plan, direct non-pooled endpoint).
+#
+# What the free plan costs you:
+# - The service sleeps after about 15 minutes without a request and takes up to a
+#   minute to wake. While it sleeps no agent runs; work continues when it wakes.
+# - One small container (512 MB) does all three jobs, one task at a time.
+# - The free Key Value instance keeps nothing across a restart. Queued jobs are
+#   re-created from PostgreSQL by the reconciler, so tasks are delayed, not lost.
+# For real use, deploy backend/render.yaml instead.
+#
+# In Render: New > Blueprint, pick this repository, and set the Blueprint path to
+# backend/render.free.yaml.
+
+services:
+  - type: keyvalue
+    name: agentflow-redis
+    region: singapore
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # reachable only from this account's services
+
+  - type: web
+    name: agentflow
+    runtime: docker
+    region: singapore
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh scripts/run-all.sh
+    healthCheckPath: /health
+    envVars:
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentflow-redis
+          property: connectionString
+      - key: APP_ENV
+        value: production
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_STARTTLS
+        value: "true"
+      # postgresql+psycopg://USER:PASSWORD@HOST/DB?sslmode=require (no "-pooler" in HOST)
+      - key: DATABASE_URL
+        sync: false
+      # At least 32 random characters: python -c "import secrets; print(secrets.token_urlsafe(48))"
+      - key: JWT_SECRET
+        sync: false
+      # The frontend's address, for example https://your-app.vercel.app (no trailing slash)
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false

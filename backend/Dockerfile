@@ -22,6 +22,7 @@ COPY alembic.ini ./
 COPY alembic ./alembic
 COPY src ./src
 COPY evals ./evals
+COPY scripts ./scripts
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
